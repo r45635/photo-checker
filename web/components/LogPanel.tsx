@@ -2,8 +2,7 @@
 
 import { useEffect, useRef, useState } from "react"
 import { X, RefreshCw, Terminal } from "lucide-react"
-
-const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
+import { BASE } from "@/lib/api"
 
 interface LogPanelProps {
   onClose: () => void

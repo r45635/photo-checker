@@ -1,6 +1,10 @@
 import type { ApplePhotoInfo, ExifInfo, PhotoRecord, ResultFile } from "./types"
 
-const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
+// Production bundle is served by the FastAPI backend itself, so API calls are
+// relative ("") and work on whatever host/port the backend picked. In `next dev`
+// (UI on :3000), web/.env.development points NEXT_PUBLIC_API_URL at the backend.
+// `||` not `??`: Next does not inline an empty variable, so it arrives undefined.
+export const BASE = process.env.NEXT_PUBLIC_API_URL || ""
 
 async function throwIfNotOk(res: Response): Promise<void> {
   if (!res.ok) {

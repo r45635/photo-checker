@@ -61,7 +61,7 @@ photo_checker/
 └── docs/screenshots/     # UI screenshots
 ```
 
-**Runtime**: FastAPI serves both the API (`/api/*`) and the Next.js static build (`/`).  
+**Runtime**: FastAPI serves both the API (`/api/*`) and the Next.js static build (`/`); the UI calls the API with relative URLs, so it works on any port.  
 **Dev**: Next.js dev server on `:3000` proxies API calls to FastAPI on `:8000`.
 
 ---
@@ -171,10 +171,12 @@ Create `~/.photo_checker/config.json`:
 ## Run
 
 ```bash
-# Production (serves web UI + API on port 8000)
+# Production (serves web UI + API on one port, opens the browser)
 source venv/bin/activate
 python api/main.py
-# → open http://localhost:8000
+# → http://localhost:8000, or the next free port if 8000 is taken (printed at start)
+# Force a port: PHOTO_CHECKER_PORT=8123 python api/main.py   (fails if busy)
+# Don't open a browser: PHOTO_CHECKER_NO_BROWSER=1
 
 # Development (hot-reload frontend + API)
 source venv/bin/activate
@@ -188,7 +190,7 @@ cd web && npm run dev                        # UI on :3000 → open http://local
 
 A self-contained `Photo Checker.app` — no Python, Node.js, or rclone to install. It bundles
 the backend, the pre-built Next.js frontend, and the **rclone** binary (so OneDrive works
-out of the box), starts the backend, and opens `http://localhost:8000` automatically.
+out of the box), starts the backend, and opens the browser on it automatically (port 8000, or the next free one).
 
 ### Install (recommended — download a release)
 

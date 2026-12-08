@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Folder, Loader2, CheckCircle2, AlertCircle, X, Cloud, ChevronDown, ChevronUp } from "lucide-react"
 import {
+  BASE,
   scanFolder,
   getOnedriveStatus,
   saveOnedriveConfig,
@@ -15,8 +16,6 @@ interface ScanDialogProps {
   onClose: () => void
   onScanned: (slug: string) => void
 }
-
-const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
 
 export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps) {
   const [folderPath, setFolderPath] = useState("")

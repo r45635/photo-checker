@@ -1646,14 +1646,51 @@ if STATIC_DIR.exists():
 
 # ── Entry point ──────────────────────────────────────────────────────────────────
 
+DEFAULT_PORT = 8000
+
+
+def _port_free(port: int, host: str = "127.0.0.1") -> bool:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((host, port))
+        except OSError:
+            return False
+    return True
+
+
+def pick_port(env: dict[str, str] | None = None, span: int = 50) -> int:
+    """Port to serve on. PHOTO_CHECKER_PORT is honoured strictly (fail loudly if
+    taken); otherwise the first free port from 8000 up, so a busy 8000 (another
+    local service) doesn't stop the app. The UI uses relative API URLs, so any
+    port works."""
+    env = os.environ if env is None else env
+    wanted = env.get("PHOTO_CHECKER_PORT", "").strip()
+    if wanted:
+        port = int(wanted)
+        if not _port_free(port):
+            raise SystemExit(f"PHOTO_CHECKER_PORT={port} is already in use")
+        return port
+    for port in range(DEFAULT_PORT, DEFAULT_PORT + span):
+        if _port_free(port):
+            return port
+    raise SystemExit(f"No free port in {DEFAULT_PORT}-{DEFAULT_PORT + span - 1}")
+
+
 if __name__ == "__main__":
     import threading, webbrowser, time as _time
 
+    port = pick_port()
+    url = f"http://localhost:{port}"
+    if port != DEFAULT_PORT:
+        _log("INFO", f"port {DEFAULT_PORT} busy — serving on {port}")
+
     def _open_browser():
         _time.sleep(1.5)
-        webbrowser.open("http://localhost:8000")
+        webbrowser.open(url)
 
-    if STATIC_DIR.exists():
-        # Production mode: serve everything from port 8000, open browser
+    print(f"Photo Checker → {url}", flush=True)
+    if STATIC_DIR.exists() and os.environ.get("PHOTO_CHECKER_NO_BROWSER") != "1":
+        # Production mode: serve UI + API on one port, open the browser on it
         threading.Thread(target=_open_browser, daemon=True).start()
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=port)
