@@ -209,8 +209,9 @@ export default function BatchBar({
                   <div className="mb-3 flex items-start gap-2 rounded-lg bg-amber-900/30 px-3 py-2 text-xs text-amber-400">
                     <AlertTriangle size={13} className="mt-0.5 shrink-0" />
                     <span>
-                      Some files were matched indirectly (copy suffix or format conversion).
-                      Review before deleting.
+                      {canDelete.filter(r => r.match_confidence === "medium").length} file(s) matched with
+                      less certainty (copy suffix, format conversion, size differs, or your copy is larger
+                      than the one in Photos). Review before deleting.
                     </span>
                   </div>
                 )}

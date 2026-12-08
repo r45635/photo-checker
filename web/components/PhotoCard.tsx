@@ -4,6 +4,7 @@ import clsx from "clsx"
 import { ArrowUpRight, Check, Film, ImageOff, Aperture, Cloud } from "lucide-react"
 import { memo, useState } from "react"
 import type { PhotoRecord } from "@/lib/types"
+import { maybeReason } from "@/lib/types"
 
 export interface PhotoCardProps {
   record: PhotoRecord
@@ -74,7 +75,7 @@ function PhotoCard({
       style={{ contentVisibility: "auto", containIntrinsicSize: "auto 240px" }}
       onClick={() => onView(record)}
       onDoubleClick={() => onOpenLightbox(record.path)}
-      title={record.safe_to_delete === "MAYBE" ? "Found in at least one source but a check errored — verify before deleting" : undefined}
+      title={maybeReason(record)}
     >
       {/* Thumbnail */}
       <div className="aspect-square bg-[#080e1a] relative overflow-hidden">

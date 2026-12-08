@@ -20,7 +20,7 @@ else:
 
 a = Analysis(
     [str(ROOT / "api" / "main.py")],
-    pathex=[str(ROOT)],
+    pathex=[str(ROOT), str(ROOT / "api")],
     binaries=_binaries,
     datas=[
         # Pre-built Next.js static frontend
@@ -58,6 +58,11 @@ a = Analysis(
         # Apple Photos
         "osxphotos",
         "osxphotos.photosdb",
+        # native macOS shell (api/mac_app.py) — PyObjC
+        "mac_app",
+        "objc",
+        "AppKit",
+        "Foundation",
         # misc
         "send2trash",
         "multipart",

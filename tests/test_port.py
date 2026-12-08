@@ -44,3 +44,25 @@ def test_explicit_port_busy_fails_loudly():
             main.pick_port(env={"PHOTO_CHECKER_PORT": str(port)})
     finally:
         held.close()
+
+
+def test_time_wait_port_counts_as_free():
+    """Recent connections leave TIME_WAIT on the port; uvicorn (SO_REUSEADDR) can
+    still bind it, so the picker must not skip it (it used to drift to 8002)."""
+    srv = _hold(_free_port())
+    port = srv.getsockname()[1]
+    cli = socket.create_connection(("127.0.0.1", port))
+    conn, _ = srv.accept()
+    conn.close()          # server side closes first → TIME_WAIT on `port`
+    cli.close()
+    srv.close()
+    assert main._port_free(port)
+
+
+def test_scan_permission_denied_without_fda(monkeypatch):
+    """No FDA must answer 'permission_denied' at once, never touch the library
+    (that would raise a blocking macOS consent dialog and freeze the server)."""
+    monkeypatch.setattr(main.sys, "platform", "darwin")
+    monkeypatch.setattr(main, "has_full_disk_access", lambda: False)
+    monkeypatch.setattr(main, "_photos_library_path", lambda: pytest.fail("library touched"))
+    assert main._check_photos_permission() == "permission_denied"

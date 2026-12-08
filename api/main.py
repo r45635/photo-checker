@@ -980,8 +980,27 @@ def _photos_library_path() -> Path | None:
     return db if db.exists() else None
 
 
+def has_full_disk_access() -> bool | None:
+    """True/False if this process has Full Disk Access, None if undeterminable.
+
+    Probes the user TCC database: without FDA it fails with EPERM immediately.
+    Touching the Photos library instead would make macOS show a consent dialog
+    and BLOCK the calling thread until it is answered — which froze the server."""
+    probe = Path.home() / "Library" / "Application Support" / "com.apple.TCC" / "TCC.db"
+    try:
+        with probe.open("rb") as f:
+            f.read(1)
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return None
+
+
 def _check_photos_permission() -> str:
     """Returns 'ok', 'no_library', or 'permission_denied'."""
+    if sys.platform == "darwin" and has_full_disk_access() is False:
+        return "permission_denied"
     db = _photos_library_path()
     if db is None:
         return "no_library"
@@ -1187,6 +1206,7 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
         load_onedrive_filenames,
         check_apple,
         _check_apple_detail,
+        file_capture_time,
         check_onedrive as _check_onedrive,
         status_label,
     )
@@ -1206,6 +1226,7 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
         apple_names   = apple_result[0] if apple_result else None
         apple_sizes   = apple_result[1] if apple_result else None
         apple_stems   = apple_result[2] if apple_result else None
+        apple_meta    = apple_result[3] if apple_result else None
 
         # Build the OneDrive filename index once (cached 24h). None = skipped.
         od_index = None
@@ -1225,9 +1246,11 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
 
         results = []
         for i, photo in enumerate(photos, 1):
+            capture_time = file_capture_time(photo) if photo.suffix.lower() in _IMAGE_EXTS_SET else None
             apple, apple_confidence, apple_reason = _check_apple_detail(
                 photo.name, apple_names,
                 stem_idx=apple_stems, size_idx=apple_sizes, filepath=photo,
+                meta_idx=apple_meta, capture_time=capture_time,
             )
 
             od_result = _check_onedrive(photo.name, od_index) if od_active else None
@@ -1239,7 +1262,9 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
                 found_in.append("onedrive")
 
             has_error = (apple is None) or (od_active and od_result is None)
-            safe = bool(found_in) and not has_error
+            # low = name found but size AND capture time differ: likely another photo
+            doubtful = has_error or apple_confidence == "low"
+            safe = bool(found_in) and not doubtful
 
             is_cloud_only = False
             if apple is True:
@@ -1256,11 +1281,11 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
                 "google_photos":     "skipped",
                 "onedrive":          status_label(od_result, not od_active),
                 "found_in":          ", ".join(found_in) if found_in else "—",
-                "safe_to_delete":    "YES" if safe else ("MAYBE" if found_in and has_error else "NO"),
+                "safe_to_delete":    "YES" if safe else ("MAYBE" if found_in and doubtful else "NO"),
                 "match_confidence":  apple_confidence,
                 "match_reason":      apple_reason,
                 "is_cloud_only":     is_cloud_only,
-                "datetime_original": None,
+                "datetime_original": capture_time[:10].replace(":", "-") if capture_time else None,
                 "has_gps":           False,
                 "has_camera":        False,
                 "width":             None,
@@ -1275,9 +1300,6 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
                         record["width"], record["height"] = _im.size
                         try:
                             exif = _im.getexif()  # public API, works for JPEG + HEIC + TIFF
-                            dt_str = exif.get(36867)
-                            if dt_str and len(dt_str) >= 10:
-                                record["datetime_original"] = dt_str[:10].replace(":", "-")
                             try:
                                 gps_ifd = exif.get_ifd(34853)
                                 record["has_gps"] = bool(gps_ifd.get(2) and gps_ifd.get(4))
@@ -1289,7 +1311,7 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
             except Exception:
                 pass
             results.append(record)
-            icon = "OK" if safe else ("?" if found_in and has_error else "NO")
+            icon = "OK" if safe else ("?" if found_in and doubtful else "NO")
             print(f"[{i:>4}/{len(photos)}] [{icon}] {photo.name}")
             if on_progress:
                 on_progress(i, len(photos), photo.name)
@@ -1639,6 +1661,13 @@ def pick_folder() -> dict[str, str]:
         return {"path": ""}
 
 
+# ── GET /api/ping — identifies a running Photo Checker (single-instance check) ──
+
+@app.get("/api/ping")
+def ping() -> dict[str, str]:
+    return {"app": "photo-checker"}
+
+
 # ── Static frontend (served when web/out/ exists — production bundle) ────────────
 
 if STATIC_DIR.exists():
@@ -1652,6 +1681,9 @@ DEFAULT_PORT = 8000
 def _port_free(port: int, host: str = "127.0.0.1") -> bool:
     import socket
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        # Same option uvicorn sets: a port left in TIME_WAIT by recent connections
+        # is reusable; a port with a live listener still fails (EADDRINUSE).
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind((host, port))
         except OSError:
@@ -1677,8 +1709,31 @@ def pick_port(env: dict[str, str] | None = None, span: int = 50) -> int:
     raise SystemExit(f"No free port in {DEFAULT_PORT}-{DEFAULT_PORT + span - 1}")
 
 
+def running_instance(span: int = 50) -> int | None:
+    """Port of a Photo Checker already serving on this Mac, if any."""
+    import urllib.request
+    for port in range(DEFAULT_PORT, DEFAULT_PORT + span):
+        if _port_free(port):
+            continue
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=0.5) as r:
+                if json.loads(r.read()).get("app") == "photo-checker":
+                    return port
+        except Exception:
+            continue
+    return None
+
+
 if __name__ == "__main__":
     import threading, webbrowser, time as _time
+
+    existing = None if os.environ.get("PHOTO_CHECKER_PORT") else running_instance()
+    if existing:
+        # Already running (e.g. started twice): just bring the UI back.
+        print(f"Photo Checker already running → http://localhost:{existing}", flush=True)
+        if os.environ.get("PHOTO_CHECKER_NO_BROWSER") != "1":
+            webbrowser.open(f"http://localhost:{existing}")
+        raise SystemExit(0)
 
     port = pick_port()
     url = f"http://localhost:{port}"
@@ -1690,6 +1745,15 @@ if __name__ == "__main__":
         webbrowser.open(url)
 
     print(f"Photo Checker → {url}", flush=True)
+    if _FROZEN and sys.platform == "darwin":
+        # Bundled .app: native shell (Dock click reopens the UI, ⌘Q stops the server).
+        try:
+            import mac_app
+        except Exception as exc:  # PyObjC missing: fall back to a plain server
+            _log("WARN", f"native app shell unavailable ({exc!r}) — running headless")
+        else:
+            mac_app.run(app, port, _log, has_full_disk_access)
+            raise SystemExit(0)
     if STATIC_DIR.exists() and os.environ.get("PHOTO_CHECKER_NO_BROWSER") != "1":
         # Production mode: serve UI + API on one port, open the browser on it
         threading.Thread(target=_open_browser, daemon=True).start()

@@ -128,13 +128,113 @@ def _file_sha1(path: Path) -> str:
     return h.hexdigest()
 
 
-def load_apple_photos_filenames() -> tuple[set, dict, set] | None:
-    """Return (name_set, size_index, stem_set) or None on failure.
+# ── Capture time (corroborates a filename match) ─────────────────────────────
+
+_EXIF_FMT = "%Y:%m:%d %H:%M:%S"
+_CORE_DATA_EPOCH = 978307200  # 2001-01-01 UTC, Photos.sqlite timestamps
+
+
+def _norm_exif_time(value) -> str | None:
+    """'YYYY:MM:DD HH:MM:SS' (local camera time) or None if absent/unparseable."""
+    import datetime as _dt
+    if not value:
+        return None
+    s = str(value).strip().replace("-", ":", 2)[:19]
+    try:
+        _dt.datetime.strptime(s, _EXIF_FMT)
+    except ValueError:
+        return None
+    return s
+
+
+def file_capture_time(path: Path) -> str | None:
+    """Camera capture time of an image file (EXIF DateTimeOriginal, else
+    DateTimeDigitized), as local 'YYYY:MM:DD HH:MM:SS'. None for videos or
+    files without EXIF. DateTimeOriginal lives in the Exif sub-IFD (0x8769),
+    not in IFD0 — reading IFD0 alone misses it for most JPEGs."""
+    try:
+        from PIL import Image
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            pass  # HEIC dates unreadable → "not comparable", never a stronger verdict
+        with Image.open(path) as im:
+            exif = im.getexif()
+            sub = exif.get_ifd(0x8769)
+            for value in (sub.get(36867), exif.get(36867), sub.get(36868), exif.get(36868)):
+                t = _norm_exif_time(value)
+                if t:
+                    return t
+    except Exception:
+        pass
+    return None
+
+
+def _apple_local_time(exif_str, created, tz_offset) -> str | None:
+    """Local capture time of a Photos asset: the stored EXIF string when present,
+    else ZDATECREATED shifted by the asset's timezone offset (None if unknown)."""
+    import datetime as _dt
+    t = _norm_exif_time(exif_str)
+    if t:
+        return t
+    if created is None or tz_offset is None:
+        return None
+    try:
+        utc = _dt.datetime.fromtimestamp(float(created) + _CORE_DATA_EPOCH, _dt.timezone.utc)
+        return (utc + _dt.timedelta(seconds=int(tz_offset))).strftime(_EXIF_FMT)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _same_capture(a: str, b: str) -> bool:
+    """Same moment, allowing ±2 s and a whole timezone shift (multiple of 15 min,
+    up to 14 h) — a camera clock set to the wrong zone is common; two different
+    shots exactly N hours apart to the second are not."""
+    import datetime as _dt
+    d = abs((_dt.datetime.strptime(a, _EXIF_FMT) - _dt.datetime.strptime(b, _EXIF_FMT)).total_seconds())
+    if d <= 2:
+        return True
+    rem = d % 900
+    return d <= 14 * 3600 and min(rem, 900 - rem) <= 2
+
+
+def _corroborate(cands: list, size: int | None, ctime: str | None) -> tuple[str, int | None]:
+    """Compare a local file with the Photos assets that share its name.
+
+    cands: [(original_size, local_capture_time), ...]
+    Returns (kind, library_size):
+      "size"     — an asset has the exact same byte size (same file)
+      "date"     — an asset has the same capture time (library_size = its size)
+      "unknown"  — nothing agrees, but some asset could not be compared
+      "mismatch" — every asset differs in size AND capture time: another photo
+    """
+    any_unknown = False
+    date_sizes: list[int] = []
+    for csize, cdt in cands:
+        if size is not None and csize and int(csize) == size:
+            return "size", int(csize)
+        if ctime and cdt:
+            if _same_capture(ctime, cdt):
+                date_sizes.append(int(csize or 0))
+        else:
+            any_unknown = True
+    if date_sizes:
+        return "date", max(date_sizes)
+    if any_unknown or not cands:
+        return "unknown", None
+    return "mismatch", None
+
+
+def load_apple_photos_filenames() -> tuple[set, dict, set, dict] | None:
+    """Return (name_set, size_index, stem_set, meta_index) or None on failure.
 
     name_set  : lowercased NFC filenames from ZORIGINALFILENAME
     size_index: {file_size_bytes: [(uuid, extension), ...]} for SHA1 fallback
     stem_set  : lowercased NFC stems (no extension) for cross-format matching
                 e.g. IMG_1495 matches IMG_1495.HEIC when backup is IMG_1495.JPG
+    meta_index: {"name": {name: [(size, local_time)]}, "stem": {stem: [...]}}
+                to corroborate a name match by size / capture time
 
     Reads Photos.sqlite directly (WAL included) — osxphotos misses recent
     imports because Photos.app keeps WAL changes in memory."""
@@ -151,7 +251,10 @@ def load_apple_photos_filenames() -> tuple[set, dict, set] | None:
             SELECT aa.ZORIGINALFILENAME,
                    aa.ZORIGINALFILESIZE,
                    a.ZUUID,
-                   a.ZFILENAME
+                   a.ZFILENAME,
+                   aa.ZEXIFTIMESTAMPSTRING,
+                   a.ZDATECREATED,
+                   aa.ZTIMEZONEOFFSET
             FROM   ZASSET a
             JOIN   ZADDITIONALASSETATTRIBUTES aa ON aa.ZASSET = a.Z_PK
             WHERE  a.ZTRASHEDSTATE = 0
@@ -160,16 +263,21 @@ def load_apple_photos_filenames() -> tuple[set, dict, set] | None:
         names: set = set()
         stems: set = set()
         size_index: dict = {}
-        for orig_fn, size, uuid, zfilename in cur.fetchall():
+        meta: dict = {"name": {}, "stem": {}}
+        for orig_fn, size, uuid, zfilename, exif_ts, created, tz in cur.fetchall():
             nfc_fn = _nfc(orig_fn).lower()
+            stem = Path(nfc_fn).stem
             names.add(nfc_fn)
-            stems.add(Path(nfc_fn).stem)
+            stems.add(stem)
+            entry = (int(size) if size else None, _apple_local_time(exif_ts, created, tz))
+            meta["name"].setdefault(nfc_fn, []).append(entry)
+            meta["stem"].setdefault(stem, []).append(entry)
             if size and uuid and zfilename:
                 ext = Path(zfilename).suffix  # e.g. ".jpeg"
                 size_index.setdefault(int(size), []).append((uuid, ext))
         con.close()
         logging.info(f"Apple Photos: {len(names)} filenames, {len(size_index)} sizes loaded")
-        return names, size_index, stems
+        return names, size_index, stems, meta
     except Exception as e:
         print(f"Apple Photos error: {e}")
         return None
@@ -181,34 +289,80 @@ def _check_apple_detail(
     stem_idx: set | None = None,
     size_idx: dict | None = None,
     filepath: Path | None = None,
+    meta_idx: dict | None = None,
+    capture_time: str | None = None,
 ) -> tuple[bool | None, str, str]:
     """Like check_apple() but also returns (confidence, human-readable reason).
 
-    confidence: "high" | "medium" | "none" | "unknown"
-    reason: short English description of how the match was determined.
+    confidence: "high" | "medium" | "low" | "none" | "unknown"
+      low = the name exists in Photos but every asset with that name differs in
+            size AND capture time: probably a different photo (e.g. two cameras
+            both producing IMG_0001.JPG). The scan reports it as MAYBE.
+    With meta_idx (from load_apple_photos_filenames) a name match is
+    corroborated by file size / capture time; without it, name-only (legacy).
     """
     if name_idx is None:
         return None, "unknown", "Apple Photos index unavailable"
     p = Path(filename)
+    size = None
+    if filepath is not None:
+        try:
+            size = filepath.stat().st_size
+        except OSError:
+            size = None
+    if meta_idx is not None and capture_time is None and filepath is not None:
+        capture_time = file_capture_time(filepath)
+
+    def judge(key: str, table: str, base: str, label: str, cross_format: bool = False):
+        """Verdict for a name/stem hit, or None to keep looking (mismatch)."""
+        if meta_idx is None:
+            return True, base, label
+        kind, lib_size = _corroborate(meta_idx[table].get(key, []), size, capture_time)
+        if kind == "size":
+            return True, "high", f"{label} + same file size"
+        if kind == "date":
+            if not cross_format and size and lib_size and size > lib_size:
+                return True, "medium", (f"{label} + same capture time, but your file is larger "
+                                        "than the one in Photos (Photos may hold a reduced copy)")
+            return True, "high", f"{label} + same capture time"
+        if kind == "unknown":
+            if base == "high":
+                return True, "medium", f"{label}; size differs and capture time not comparable"
+            return True, base, label
+        return None  # mismatch
+
+    low_reason = None
+    candidates = []
     # 1. Exact name match
-    if _nfc(filename).lower() in name_idx:
-        return True, "high", "Exact filename match"
+    key = _nfc(filename).lower()
+    if key in name_idx:
+        candidates.append((key, "name", "high", "Exact filename match", False))
     # 2. Backup has copy suffix → Apple Photos has the original
     stem_stripped = _strip_copy_suffix(p.stem)
     if stem_stripped != p.stem:
-        if _nfc(stem_stripped + p.suffix).lower() in name_idx:
-            return True, "medium", "Filename match after stripping copy suffix"
+        k = _nfc(stem_stripped + p.suffix).lower()
+        if k in name_idx:
+            candidates.append((k, "name", "medium", "Filename match after stripping copy suffix", False))
     # 3. Backup has no copy suffix → Apple Photos added one on import
-    if _nfc(p.stem + " - Copy" + p.suffix).lower() in name_idx:
-        return True, "medium", "Matched reverse copy suffix"
+    k = _nfc(p.stem + " - Copy" + p.suffix).lower()
+    if k in name_idx:
+        candidates.append((k, "name", "medium", "Matched reverse copy suffix", False))
     # 4. Cross-format stem match: IMG_1495.JPG → IMG_1495.HEIC (iPhone Live Photo)
-    if stem_idx is not None and _nfc(p.stem).lower() in stem_idx:
-        return True, "medium", "Stem match (format conversion, e.g. JPG↔HEIC)"
+    if stem_idx is not None:
+        k = _nfc(p.stem).lower()
+        if k in stem_idx:
+            candidates.append((k, "stem", "medium", "Stem match (format conversion, e.g. JPG↔HEIC)", True))
+    for k, table, base, label, cross in candidates:
+        verdict = judge(k, table, base, label, cross)
+        if verdict is not None:
+            return verdict
+        if low_reason is None:
+            low_reason = ("Same name in Photos, but different size and capture time "
+                          "— probably a different photo")
     # 5. SHA-1 fallback: match by file size then content
     if size_idx and filepath and filepath.is_file():
         try:
-            size = filepath.stat().st_size
-            candidates = size_idx.get(size, [])
+            candidates = size_idx.get(size if size is not None else filepath.stat().st_size, [])
             if candidates:
                 backup_sha1 = _file_sha1(filepath)
                 lib_root = _photos_library_path()
@@ -220,6 +374,8 @@ def _check_apple_detail(
                             return True, "high", "File content match (SHA-1)"
         except Exception:
             pass
+    if low_reason:
+        return True, "low", low_reason
     return False, "none", "No match found"
 
 
@@ -557,6 +713,7 @@ def main():
     apple_names: set | None  = apple_result[0] if apple_result else None
     apple_sizes: dict | None = apple_result[1] if apple_result else None
     apple_stems: set | None  = apple_result[2] if apple_result else None
+    apple_meta: dict | None  = apple_result[3] if apple_result else None
     google_idx = None if args.skip_google else load_google_filenames(config, args.refresh_cache)
     onedrive_idx = None if args.skip_onedrive else load_onedrive_filenames(force_refresh=args.refresh_cache)
 
@@ -565,7 +722,11 @@ def main():
     # ── Process each photo ────────────────────────────────────────────────────
     results = []
     for i, photo in enumerate(photos, 1):
-        apple    = check_apple(photo.name, apple_names, apple_sizes, photo, apple_stems) if not args.skip_apple else None
+        apple, apple_conf = None, "unknown"
+        if not args.skip_apple:
+            apple, apple_conf, _ = _check_apple_detail(
+                photo.name, apple_names, stem_idx=apple_stems, size_idx=apple_sizes,
+                filepath=photo, meta_idx=apple_meta)
         google   = check_google(photo.name, google_idx) if not args.skip_google else None
         onedrive = check_onedrive(photo.name, onedrive_idx) if not args.skip_onedrive else None
 
@@ -576,7 +737,9 @@ def main():
         # Safe to delete = found in at least one repo AND no check resulted in an error
         checks = [(apple, args.skip_apple), (google, args.skip_google), (onedrive, args.skip_onedrive)]
         has_error = any(v is None and not skipped for v, skipped in checks)
-        safe = bool(found_in) and not has_error
+        # low = same name but different size and capture time: never auto-delete
+        doubtful = has_error or apple_conf == "low"
+        safe = bool(found_in) and not doubtful
 
         results.append({
             'filename':      photo.name,
@@ -586,10 +749,10 @@ def main():
             'google_photos': status_label(google,   args.skip_google),
             'onedrive':      status_label(onedrive, args.skip_onedrive),
             'found_in':      ', '.join(found_in) if found_in else '—',
-            'safe_to_delete': 'YES' if safe else ('MAYBE' if found_in and has_error else 'NO'),
+            'safe_to_delete': 'YES' if safe else ('MAYBE' if found_in and doubtful else 'NO'),
         })
 
-        icon = 'OK' if safe else ('?' if found_in and has_error else 'NO')
+        icon = 'OK' if safe else ('?' if found_in and doubtful else 'NO')
         print(f"[{i:>4}/{len(photos)}] [{icon}] {photo.name}")
 
     # ── Write output ──────────────────────────────────────────────────────────

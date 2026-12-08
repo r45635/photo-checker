@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react"
 import { X, Star, Cloud, CloudOff, ExternalLink, CheckCircle2, Loader2, Image as ImageIcon, FolderOpen, UploadCloud } from "lucide-react"
 import type { ApplePhotoInfo, ExifInfo, PhotoRecord } from "@/lib/types"
+import { maybeReason } from "@/lib/types"
 import {
   thumbnailUrl,
   videoUrl,
@@ -214,7 +215,7 @@ export default function DetailPanel({ record, slug, onClose, onImported, onUploa
                   "text-xs font-bold px-2 py-0.5 rounded-full shrink-0",
                   STATUS_STYLES[record.safe_to_delete] ?? "bg-slate-700 text-slate-300",
                 ].join(" ")}
-                title={record.safe_to_delete === "MAYBE" ? "Found in at least one source, but a check errored — verify before deleting" : undefined}
+                title={maybeReason(record)}
               >
                 {record.safe_to_delete}
               </span>
@@ -399,8 +400,15 @@ export default function DetailPanel({ record, slug, onClose, onImported, onUploa
                   )}
                   {record.match_confidence === "medium" && (
                     <p className="text-xs text-amber-400/70 mt-1">
-                      Correspondance indirecte : {record.match_reason?.toLowerCase()}.
+                      Correspondance moins sûre : {record.match_reason?.toLowerCase()}.
                       Vérifiez avant de supprimer.
+                    </p>
+                  )}
+                  {record.match_confidence === "low" && (
+                    <p className="text-xs text-rose-400 mt-1">
+                      Même nom dans Photos, mais taille et date de prise de vue différentes :
+                      probablement une autre photo. Comparez avec l&apos;aperçu Photos ci-dessous —
+                      si elles diffèrent, importez celle-ci au lieu de la supprimer.
                     </p>
                   )}
                   {!appleLoading && !appleError && appleInfo !== null && (

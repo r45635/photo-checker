@@ -1,7 +1,8 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Loader2 } from "lucide-react"
+import { Download, Loader2 } from "lucide-react"
+import { downloadCsv } from "@/lib/csv"
 import Sidebar from "@/components/Sidebar"
 import PhotoCard from "@/components/PhotoCard"
 import DetailPanel from "@/components/DetailPanel"
@@ -623,8 +624,24 @@ export default function HomePage() {
             ))}
           </div>
 
-          {/* Right: loading / error */}
+          {/* Right: export / loading / error */}
           <div className="shrink-0 flex items-center gap-2">
+            {selectedSlug && filtered.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const tag = filterStatus === "ALL" ? "all" : filterStatus.toLowerCase()
+                  const day = new Date().toISOString().slice(0, 10)
+                  downloadCsv(filtered, `${selectedSlug}-${tag}-${day}.csv`)
+                }}
+                title={`Export the ${filtered.length.toLocaleString()} file(s) currently shown (filters applied) as CSV`}
+                className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors duration-150 hover:bg-[#13203a]"
+                style={{ background: "#0d1625", color: "#94a3b8" }}
+              >
+                <Download size={13} />
+                Export CSV ({filtered.length.toLocaleString()})
+              </button>
+            )}
             {loading && (
               <div className="flex items-center gap-1.5" style={{ color: "#4a6080" }}>
                 <Loader2 size={14} className="animate-spin" />

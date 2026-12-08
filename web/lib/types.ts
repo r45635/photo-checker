@@ -10,7 +10,7 @@ export interface PhotoRecord {
   _subfolder: string        // "" for root level files
   width?: number | null
   height?: number | null
-  match_confidence?: "high" | "medium" | "none" | "unknown"
+  match_confidence?: "high" | "medium" | "low" | "none" | "unknown"
   match_reason?: string
   is_cloud_only?: boolean
   datetime_original?: string | null
@@ -89,4 +89,11 @@ export interface BatchAction {
   type: "delete" | "import" | "force_delete" | "move"
   step: 1 | 2
   destFolder?: string
+}
+
+/** Why a record is MAYBE — shown as a tooltip on the badge/card. */
+export function maybeReason(r: PhotoRecord): string | undefined {
+  if (r.safe_to_delete !== "MAYBE") return undefined
+  if (r.match_confidence === "low") return `${r.match_reason ?? "Same name, different photo"} — verify before deleting`
+  return "Found in at least one source, but a check errored — verify before deleting"
 }

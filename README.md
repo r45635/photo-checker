@@ -201,6 +201,10 @@ out of the box), starts the backend, and opens the browser on it automatically (
    (once), or run `xattr -cr "/Applications/Photo Checker.app"`.
 4. **Full Disk Access** (required to read the Apple Photos library):
    System Settings → Privacy & Security → **Full Disk Access** → add **Photo Checker** → relaunch.
+   If access is missing, the app says so at launch with an **Open Settings** button (it no longer
+   hangs on a hidden macOS consent dialog).
+   The app lives in the Dock: **click its icon** to reopen the UI if you closed the tab, **⌘Q** stops it.
+   A locally rebuilt app is a new binary for macOS: re-enable Full Disk Access after each rebuild.
 5. **OneDrive** (optional): in the scan dialog, expand **Cloud sources** → **Connect OneDrive**
    → log in once in the browser. Nothing else to install.
 
@@ -242,7 +246,8 @@ on PATH (`brew install rclone`) so it gets bundled.
    - **Trash** — move YES files to macOS Trash (recoverable; review `match_confidence` before bulk trashing)
    - **Import** — send NO files to Apple Photos (with live progress and auto-advance to next photo)
    - **Force delete** — move or trash files without confirmed backup (requires typing `DELETE`)
-6. Use **Server logs** (bottom of sidebar) to inspect backend activity and diagnose import errors.
+6. **Export CSV** (top bar) saves the files currently shown — all filters applied — e.g. the `NO` list of photos backed up nowhere.
+7. Use **Server logs** (bottom of sidebar) to inspect backend activity and diagnose import errors.
 
 ### Keyboard shortcuts
 
@@ -271,15 +276,18 @@ Matching is **filename-based**, not hash-based — hashes change when metadata i
 **Visual duplicate detection**: Apple Photos uses perceptual AI to detect duplicate photos during import, even when filenames and file sizes differ (e.g., a JPEG re-export of a HEIC). When Photos silently skips an import (empty stdout, exit 0), the tool correctly treats this as `already_in_photos` — a successful match.
 
 **`safe_to_delete = YES`** means: found in ≥ 1 repository AND zero check errors. This is a signal for review, not a guarantee — matching is filename-based, not hash-based.  
-**`safe_to_delete = MAYBE`** = found somewhere but at least one check errored. Treat with extra caution. Hovering the MAYBE badge shows an explanation.
+**Size / capture-time corroboration**: a filename hit is then checked against what Photos stores for that name (original file size and local capture time, `ZEXIFTIMESTAMPSTRING`). Same byte size, or same capture time (±2 s, or a whole timezone shift), confirms it. If **every** photo with that name differs in both size and capture time, it is most likely a *different* photo (two cameras both writing `IMG_0001.JPG`): the record becomes `MAYBE` with confidence `low`, never `YES`. This matters most with "Optimize Mac Storage", where originals live in iCloud and the SHA-1 fallback cannot read them.
+
+**`safe_to_delete = MAYBE`** = found somewhere but either a check errored, or the name matched a different-looking photo (`low`). Treat with extra caution. Hovering the MAYBE badge shows the reason.
 
 **`match_confidence`** indicates how the match was found:
-- `high` — exact filename match or SHA-1 content match
-- `medium` — copy-suffix normalization or cross-format stem match (JPG↔HEIC)
+- `high` — name match confirmed by same file size or same capture time, or SHA-1 content match
+- `medium` — less certain: copy-suffix / cross-format match not confirmed, size differs with no comparable date, or your file is **larger** than the one in Photos (Photos may hold a reduced copy)
+- `low` — same name, but different size **and** capture time: probably another photo → `MAYBE`
 - `none` — no match found
 - `unknown` — Apple Photos index unavailable
 
-`medium` matches are shown with an amber warning in the detail panel and in the batch-delete confirmation. Review them before bulk deletion.
+`medium` matches are shown with an amber warning in the detail panel and in the batch-delete confirmation; `low` ones with a red warning next to the Photos preview of the homonym, so you can compare. Review them before bulk deletion.
 
 ---
 
