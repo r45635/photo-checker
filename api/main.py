@@ -86,7 +86,7 @@ app = FastAPI(title="photo-checker API", version="1.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    # Local app: allow localhost AND 127.0.0.1 on any port (dev :3000, bundled :8000).
+    # Local app: allow localhost AND 127.0.0.1 on any port (dev :3000, bundled :8765).
     # A hardcoded host list breaks when the browser origin differs from the baked API
     # base (e.g. VS Code Simple Browser pins 127.0.0.1 while the bundle calls localhost).
     allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
@@ -1675,7 +1675,9 @@ if STATIC_DIR.exists():
 
 # ── Entry point ──────────────────────────────────────────────────────────────────
 
-DEFAULT_PORT = 8000
+# Not 8000: that common dev port belongs to other local services (on the Mac Studio,
+# workspace-mcp-perso). Taking it first at login silently stole their port.
+DEFAULT_PORT = 8765
 
 
 def _port_free(port: int, host: str = "127.0.0.1") -> bool:
@@ -1693,8 +1695,8 @@ def _port_free(port: int, host: str = "127.0.0.1") -> bool:
 
 def pick_port(env: dict[str, str] | None = None, span: int = 50) -> int:
     """Port to serve on. PHOTO_CHECKER_PORT is honoured strictly (fail loudly if
-    taken); otherwise the first free port from 8000 up, so a busy 8000 (another
-    local service) doesn't stop the app. The UI uses relative API URLs, so any
+    taken); otherwise the first free port from DEFAULT_PORT up, so a busy default
+    (another local service) doesn't stop the app. The UI uses relative API URLs, so any
     port works."""
     env = os.environ if env is None else env
     wanted = env.get("PHOTO_CHECKER_PORT", "").strip()

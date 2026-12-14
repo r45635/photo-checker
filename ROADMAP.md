@@ -119,7 +119,7 @@ Graph API path was dropped in favour of the `rclone` CLI (built-in OAuth, no Azu
 - [ ] Settings screen (API credentials, cache management)
 - [x] Export filtered results as CSV (client-side, all filters applied)
 - [x] Native app shell: Dock click reopens the UI, ⌘Q stops the server, single instance, Full Disk Access prompt with a Settings button
-- [x] Runs on any port (relative API base; first free port from 8000)
+- [x] Runs on any port (relative API base; first free port from 8765)
 - [ ] Dark/light mode
 - [x] Packaged macOS app (PyInstaller + Next.js static bundle) — `build.sh` + `photo_checker.spec`
 - [x] One-click release: bundled **rclone**, drag-to-Applications **DMG** (`scripts/package_dmg.sh`), and a **tag → GitHub Release** workflow (`.github/workflows/release.yml`)

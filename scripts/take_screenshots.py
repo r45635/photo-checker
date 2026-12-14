@@ -8,7 +8,7 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = "http://localhost:8765"
 OUT_DIR = Path(__file__).parent.parent / "docs" / "screenshots"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 

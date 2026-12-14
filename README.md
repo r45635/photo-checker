@@ -174,7 +174,7 @@ Create `~/.photo_checker/config.json`:
 # Production (serves web UI + API on one port, opens the browser)
 source venv/bin/activate
 python api/main.py
-# → http://localhost:8000, or the next free port if 8000 is taken (printed at start)
+# → http://localhost:8765, or the next free port if 8765 is taken (printed at start)
 # Force a port: PHOTO_CHECKER_PORT=8123 python api/main.py   (fails if busy)
 # Don't open a browser: PHOTO_CHECKER_NO_BROWSER=1
 
@@ -190,7 +190,7 @@ cd web && npm run dev                        # UI on :3000 → open http://local
 
 A self-contained `Photo Checker.app` — no Python, Node.js, or rclone to install. It bundles
 the backend, the pre-built Next.js frontend, and the **rclone** binary (so OneDrive works
-out of the box), starts the backend, and opens the browser on it automatically (port 8000, or the next free one).
+out of the box), starts the backend, and opens the browser on it automatically (port 8765, or the next free one).
 
 ### Install (recommended — download a release)
 
