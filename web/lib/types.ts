@@ -12,6 +12,8 @@ export interface PhotoRecord {
   height?: number | null
   match_confidence?: "high" | "medium" | "low" | "none" | "unknown"
   match_reason?: string
+  onedrive_match?: "size" | "name" | "unknown" | null  // how a OneDrive name hit was confirmed
+  status_reason?: string    // why YES / MAYBE / NO (server-side rule)
   is_cloud_only?: boolean
   datetime_original?: string | null
   has_gps?: boolean
@@ -94,6 +96,12 @@ export interface BatchAction {
 /** Why a record is MAYBE — shown as a tooltip on the badge/card. */
 export function maybeReason(r: PhotoRecord): string | undefined {
   if (r.safe_to_delete !== "MAYBE") return undefined
+  if (r.status_reason) return r.status_reason
   if (r.match_confidence === "low") return `${r.match_reason ?? "Same name, different photo"} — verify before deleting`
   return "Found in at least one source, but a check errored — verify before deleting"
+}
+
+/** Uploadable to OneDrive: absent there, or only a same-name file of another size. */
+export function canUploadToOneDrive(r: PhotoRecord): boolean {
+  return r.onedrive === "no" || (r.onedrive === "yes" && r.onedrive_match === "name")
 }

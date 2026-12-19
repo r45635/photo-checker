@@ -135,8 +135,10 @@ rclone lsd onedrive:
 
 Then in the app's **Scan** dialog, expand **Cloud sources**, tick **Check against
 OneDrive**, and scan. The first scan indexes your entire OneDrive filename list once
-(this can take a few minutes on large drives) and caches it for 24 h; subsequent scans
-are instant. An optional **subfolder** field limits indexing to e.g. `Images` so a huge
+(this can take a few minutes on large drives; ~90 s for 67k files) and caches it for 24 h;
+subsequent scans are instant. The listing carries each file's **size** at no extra cost: a OneDrive
+file with the same name but another size (another photo, or an edited/re-encoded version) does not
+count as a backup — the photo stays `MAYBE` and can be uploaded. An optional **subfolder** field limits indexing to e.g. `Images` so a huge
 drive isn't walked in full.
 
 > **Why rclone?** Microsoft has deprecated personal-account app registrations outside a
@@ -203,6 +205,10 @@ out of the box), starts the backend, and opens the browser on it automatically (
    System Settings → Privacy & Security → **Full Disk Access** → add **Photo Checker** → relaunch.
    If access is missing, the app says so at launch with an **Open Settings** button (it no longer
    hangs on a hidden macOS consent dialog).
+   **Photos access (macOS 27+)**: reading the library now also needs the Photos permission, even with
+   Full Disk Access. The app asks for it **at launch** — answer **Allow Full Access** (*Select Photos*
+   is not enough). Until then a scan answers at once with what to grant, instead of freezing on a
+   dialog. Change it later in System Settings → Privacy & Security → **Photos**.
    The app lives in the Dock: **click its icon** to reopen the UI if you closed the tab, **⌘Q** stops it.
    A locally rebuilt app is a new binary for macOS: re-enable Full Disk Access after each rebuild.
 5. **OneDrive** (optional): in the scan dialog, expand **Cloud sources** → **Connect OneDrive**
@@ -275,7 +281,7 @@ Matching is **filename-based**, not hash-based — hashes change when metadata i
 
 **Visual duplicate detection**: Apple Photos uses perceptual AI to detect duplicate photos during import, even when filenames and file sizes differ (e.g., a JPEG re-export of a HEIC). When Photos silently skips an import (empty stdout, exit 0), the tool correctly treats this as `already_in_photos` — a successful match.
 
-**`safe_to_delete = YES`** means: found in ≥ 1 repository AND zero check errors. This is a signal for review, not a guarantee — matching is filename-based, not hash-based.  
+**`safe_to_delete = YES`** means: **confirmed** in ≥ 1 repository (Apple Photos: name match of high/medium confidence; OneDrive: same name **and same byte size**) AND zero check errors. A name-only hit is never enough on its own. This is a signal for review, not a guarantee. The reason is stored per record (`status_reason`, also in the CSV export).  
 **Size / capture-time corroboration**: a filename hit is then checked against what Photos stores for that name (original file size and local capture time, `ZEXIFTIMESTAMPSTRING`). Same byte size, or same capture time (±2 s, or a whole timezone shift), confirms it. If **every** photo with that name differs in both size and capture time, it is most likely a *different* photo (two cameras both writing `IMG_0001.JPG`): the record becomes `MAYBE` with confidence `low`, never `YES`. This matters most with "Optimize Mac Storage", where originals live in iCloud and the SHA-1 fallback cannot read them.
 
 **`safe_to_delete = MAYBE`** = found somewhere but either a check errored, or the name matched a different-looking photo (`low`). Treat with extra caution. Hovering the MAYBE badge shows the reason.
@@ -300,7 +306,8 @@ Matching is **filename-based**, not hash-based — hashes change when metadata i
 | Copy-suffix stripping | Users make copies like "IMG_1234 - Copie.jpg" or "Chloé (1).jpg"; these are the same photo — handles Apple Photos duplicate merge |
 | Google Photos uses a local 24 h cache | The API has no filename search; listing everything once avoids thousands of paginated API calls |
 | OneDrive via `rclone` (not the Graph API) | Microsoft deprecated personal-account app registrations; rclone's built-in OAuth client needs no Azure setup |
-| OneDrive filename index cached 24 h | `rclone lsf -R` lists all names once (an O(1) lookup per photo) instead of one API call per file |
+| OneDrive filename index cached 24 h | `rclone lsf -R --format ps` lists all names **and sizes** once (an O(1) lookup per photo) instead of one API call per file |
+| One verdict rule (`decide_status`) | Scan, CLI and the import/upload patches all derive YES/MAYBE/NO from the same function, so they cannot drift apart |
 | Deletion via `send2trash` | Never permanent; files land in macOS Trash and can be restored |
 | `skip check duplicates true` in AppleScript import | Prevents Photos from showing a blocking dialog that would time out the API |
 | Silent import (empty stdout) = success | Photos silently skips visual duplicates (exit 0, no output) — correctly treated as already imported |

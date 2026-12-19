@@ -96,6 +96,7 @@ Graph API path was dropped in favour of the `rclone` CLI (built-in OAuth, no Azu
 - [x] OneDrive: filename cache (rclone lists all names once, cached 24 h — done in 2.2)
 - [ ] Google token auto-refresh validation
 - [x] Size + capture time corroborate a filename match; same name but different size **and** date → `low` / MAYBE (reduces false positives)
+- [x] OneDrive matches confirmed by byte size; same name, other size → MAYBE (uploadable), never YES on its own
 - [ ] EXIF date+size as a match signal for *renamed* files (reduce false negatives)
 - [ ] Hash-based fallback for Apple Photos (already have fingerprint index — wire into scan)
 

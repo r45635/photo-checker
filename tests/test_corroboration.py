@@ -127,3 +127,32 @@ def test_no_meta_keeps_legacy_name_only(tmp_path):
     f = _file(tmp_path, "IMG_0001.JPG", 50)
     found, conf, _ = _check_apple_detail("IMG_0001.JPG", {"img_0001.jpg"}, filepath=f)
     assert (found, conf) == (True, "high")
+
+
+# ── decide_status: one rule for scan, CLI and import/upload patches ──────────
+
+from photo_checker import decide_status, status_from_record  # noqa: E402
+
+
+@pytest.mark.parametrize("apple,conf,od,od_match,err,expected", [
+    (True, "high", None, None, False, "YES"),
+    (True, "medium", True, "name", False, "YES"),     # Apple carries it
+    (True, "low", True, "size", False, "YES"),        # OneDrive holds the same file
+    (True, "low", None, None, False, "MAYBE"),        # Apple homonym only
+    (False, "none", True, "name", False, "MAYBE"),    # OneDrive homonym only
+    (False, "none", True, "unknown", False, "MAYBE"),
+    (False, "none", True, "size", False, "YES"),
+    (False, "none", True, None, False, "YES"),        # legacy record, no size info
+    (True, "high", None, None, True, "MAYBE"),        # a check errored
+    (False, "none", False, None, False, "NO"),
+])
+def test_decide_status(apple, conf, od, od_match, err, expected):
+    status, reason = decide_status(apple, conf, od, od_match, err)
+    assert status == expected
+    assert reason
+
+
+def test_status_from_record_after_upload():
+    rec = {"apple_photos": "no", "match_confidence": "none", "google_photos": "skipped",
+           "onedrive": "yes", "onedrive_match": "size"}
+    assert status_from_record(rec)[0] == "YES"

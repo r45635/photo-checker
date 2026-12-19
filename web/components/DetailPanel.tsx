@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react"
 import { X, Star, Cloud, CloudOff, ExternalLink, CheckCircle2, Loader2, Image as ImageIcon, FolderOpen, UploadCloud } from "lucide-react"
 import type { ApplePhotoInfo, ExifInfo, PhotoRecord } from "@/lib/types"
-import { maybeReason } from "@/lib/types"
+import { canUploadToOneDrive, maybeReason } from "@/lib/types"
 import {
   thumbnailUrl,
   videoUrl,
@@ -553,11 +553,21 @@ export default function DetailPanel({ record, slug, onClose, onImported, onUploa
                         : "text-amber-400"
                     }
                   >
-                    {record.onedrive}
+                    {record.onedrive === "yes" && record.onedrive_match === "size"
+                      ? "yes · same file"
+                      : record.onedrive === "yes" && record.onedrive_match === "name"
+                      ? "same name, other size"
+                      : record.onedrive}
                   </span>
                 </div>
               )}
-              {record.onedrive === "no" && (
+              {record.onedrive === "yes" && record.onedrive_match === "name" && (
+                <p className="text-xs text-amber-400/80">
+                  Un fichier du même nom existe dans OneDrive, mais avec une autre taille : autre photo
+                  ou autre version. Il ne compte pas comme sauvegarde — envoyez celle-ci si vous voulez la garder.
+                </p>
+              )}
+              {canUploadToOneDrive(record) && (
                 <div className="pt-1">
                   <button
                     onClick={handleUploadOnedrive}

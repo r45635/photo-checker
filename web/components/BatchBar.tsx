@@ -3,6 +3,7 @@
 import { useState } from "react"
 import { X, Trash2, AlertTriangle, CheckSquare, UploadCloud, Aperture } from "lucide-react"
 import type { PhotoRecord } from "@/lib/types"
+import { canUploadToOneDrive } from "@/lib/types"
 import { deletePhotos, movePhotos, importPhoto, patchImportedBatch, uploadToOnedrive, pickFolder } from "@/lib/api"
 
 interface BatchBarProps {
@@ -51,7 +52,7 @@ export default function BatchBar({
   // so you can complete a backup in either direction (e.g. a OneDrive-only photo is
   // still importable to Apple Photos even though it's already "safe to delete").
   const canImport = batchRecords.filter((r) => r.apple_photos === "no")   // not in Apple → importable
-  const canUpload = batchRecords.filter((r) => r.onedrive === "no")       // not in OneDrive → uploadable
+  const canUpload = batchRecords.filter(canUploadToOneDrive)  // absent, or homonym of another size
   const canDelete = batchRecords.filter((r) => r.safe_to_delete === "YES")
   const canForce = batchRecords.filter(
     (r) => r.safe_to_delete === "NO" || r.safe_to_delete === "MAYBE"

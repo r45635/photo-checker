@@ -537,36 +537,48 @@ def onedrive_remotes() -> list[str]:
     return remotes
 
 
-def _fetch_onedrive_filenames(remote: str, path: str = '', on_progress=None) -> set:
-    """Stream `rclone lsf -R --files-only` and return NFC-lowercased basenames.
+ONEDRIVE_CACHE_VERSION = 2  # v2 stores sizes; older caches are rebuilt
 
-    `path` optionally restricts the listing to a subfolder (e.g. "Images"), which
-    is much faster than indexing an entire multi-hundred-GB drive.
+
+def _fetch_onedrive_filenames(remote: str, path: str = '', on_progress=None) -> dict:
+    """Stream `rclone lsf -R --files-only --format ps` and return
+    {NFC-lowercased basename: [byte sizes of every file with that name]}.
+
+    Sizes come in the same listing (no extra API call) and let a name match be
+    confirmed as the same file. `path` optionally restricts the listing to a
+    subfolder (e.g. "Images"), much faster than a whole multi-hundred-GB drive.
     """
-    names: set[str] = set()
+    files: dict[str, list[int]] = {}
     target = f'{remote}:{path}' if path else f'{remote}:'
     proc = subprocess.Popen(
-        [_rclone_bin(), 'lsf', '--recursive', '--files-only', target],
+        [_rclone_bin(), 'lsf', '--recursive', '--files-only',
+         '--format', 'ps', '--separator', '\t', target],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     assert proc.stdout is not None
     for line in proc.stdout:
-        base = os.path.basename(line.rstrip('\n'))
-        if base:
-            names.add(_nfc(base).lower())
-        if on_progress and len(names) % 5000 == 0:
-            on_progress(len(names))
+        rel, _, size = line.rstrip('\n').rpartition('\t')
+        if not _:
+            rel, size = size, ''  # no separator: name only
+        base = os.path.basename(rel)
+        if not base:
+            continue
+        sizes = files.setdefault(_nfc(base).lower(), [])
+        if size.strip().isdigit():
+            sizes.append(int(size))
+        if on_progress and len(files) % 5000 == 0:
+            on_progress(len(files))
     proc.wait()
     if proc.returncode not in (0, None):
         raise RuntimeError(f"rclone lsf exited with code {proc.returncode}")
-    return names
+    return files
 
 
 def load_onedrive_filenames(remote: str = ONEDRIVE_REMOTE,
                             path: str = '',
                             force_refresh: bool = False,
-                            on_progress=None) -> set | None:
-    """Return the cached set of OneDrive filenames, refreshing if stale/missing.
+                            on_progress=None) -> dict | None:
+    """Return the cached OneDrive index {name: [sizes]}, refreshing if stale/missing.
 
     `path` optionally limits indexing to a subfolder. Returns None (skip) if rclone
     is unavailable or the remote is not configured.
@@ -581,40 +593,102 @@ def load_onedrive_filenames(remote: str = ONEDRIVE_REMOTE,
     try:
         if not force_refresh and ONEDRIVE_CACHE_FILE.exists():
             cached = json.loads(ONEDRIVE_CACHE_FILE.read_text())
-            if cached.get('remote') == remote and cached.get('path', '') == path:
+            if (cached.get('version') == ONEDRIVE_CACHE_VERSION
+                    and cached.get('remote') == remote and cached.get('path', '') == path):
                 age = datetime.now() - datetime.fromisoformat(cached['fetched_at'])
                 if age < timedelta(hours=ONEDRIVE_CACHE_TTL_HRS):
-                    names = set(cached['filenames'])
-                    print(f"  OneDrive: {len(names):,} files from cache "
+                    files = cached['files']
+                    print(f"  OneDrive: {len(files):,} files from cache "
                           f"(age {int(age.total_seconds()//3600)}h).")
-                    return names
+                    return files
 
         scope = f"{remote}:{path}" if path else f"{remote}: (whole drive)"
         print(f"  OneDrive: indexing {scope} via rclone (first run can take minutes)…")
-        names = _fetch_onedrive_filenames(remote, path=path, on_progress=on_progress)
+        files = _fetch_onedrive_filenames(remote, path=path, on_progress=on_progress)
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         ONEDRIVE_CACHE_FILE.write_text(json.dumps({
+            'version':    ONEDRIVE_CACHE_VERSION,
             'fetched_at': datetime.now().isoformat(),
             'remote':     remote,
             'path':       path,
-            'filenames':  list(names),
+            'files':      files,
         }))
-        print(f"  OneDrive: {len(names):,} files indexed and cached.")
-        return names
+        print(f"  OneDrive: {len(files):,} files indexed and cached.")
+        return files
 
     except Exception as e:
         print(f"  WARNING: OneDrive error ({e}) — skipping.")
         return None
 
 
-def check_onedrive(filename: str, index: set | None) -> bool | None:
+def check_onedrive(filename: str, index) -> bool | None:
     """Return True/False if `index` is available, else None (skipped)."""
     if index is None:
         return None
     return _nfc(filename).lower() in index
 
 
-# ── OneDrive upload (via rclone) ──────────────────────────────────────────────────
+def onedrive_match(filename: str, size: int | None, index) -> str | None:
+    """How a OneDrive name hit is confirmed:
+    "size"    — a OneDrive file with that name has the same byte size (same file)
+    "name"    — same name, but every such file has another size (other photo/version)
+    "unknown" — sizes not available (no index sizes or local size unknown)
+    None      — not in OneDrive (or OneDrive skipped)
+    """
+    if index is None:
+        return None
+    key = _nfc(filename).lower()
+    if key not in index:
+        return None
+    sizes = index[key] if isinstance(index, dict) else []
+    if size is None or not sizes:
+        return "unknown"
+    return "size" if size in sizes else "name"
+
+
+# ── Verdict (shared by the scan, the CLI and the import/upload patches) ──────────
+
+def decide_status(apple: bool | None, apple_conf: str | None,
+                  onedrive: bool | None, od_match: str | None,
+                  has_error: bool) -> tuple[str, str]:
+    """(safe_to_delete, status_reason) from per-source results.
+
+    YES only if a source CONFIRMS the photo — Apple: name match with high/medium
+    confidence; OneDrive: same name AND same size (od_match None = legacy record
+    without size info, kept as before) — and no check errored. Found only by a
+    doubtful match → MAYBE with the reason. Found nowhere → NO.
+    """
+    apple_strong = apple is True and apple_conf in ("high", "medium")
+    od_strong = onedrive is True and od_match in ("size", None)
+    found = apple is True or onedrive is True
+    if (apple_strong or od_strong) and not has_error:
+        why = []
+        if apple_strong:
+            why.append("in Apple Photos")
+        if od_strong:
+            why.append("same file in OneDrive" if od_match == "size" else "in OneDrive")
+        return "YES", "Confirmed " + " and ".join(why)
+    if not found:
+        return "NO", "Not found in any source"
+    reasons = []
+    if has_error:
+        reasons.append("a check errored")
+    if apple is True and not apple_strong:
+        reasons.append("same name in Apple Photos but different size and capture time")
+    if onedrive is True and not od_strong:
+        reasons.append("same name in OneDrive but a different size (another photo or version)"
+                       if od_match == "name" else "same name in OneDrive, size not comparable")
+    text = "; ".join(reasons) or "verify before deleting"
+    return "MAYBE", text[0].upper() + text[1:] + " — verify before deleting"
+
+
+def status_from_record(rec: dict) -> tuple[str, str]:
+    """decide_status() for a stored result record (fields "yes"/"no"/"error"/"skipped")."""
+    def b(v):
+        return True if v == "yes" else (False if v == "no" else None)
+    has_error = any(rec.get(f) == "error" for f in ("apple_photos", "google_photos", "onedrive"))
+    return decide_status(b(rec.get("apple_photos")), rec.get("match_confidence"),
+                         b(rec.get("onedrive")), rec.get("onedrive_match"), has_error)
 
 
 def onedrive_dir_names(remote: str, path: str) -> set:
@@ -737,9 +811,14 @@ def main():
         # Safe to delete = found in at least one repo AND no check resulted in an error
         checks = [(apple, args.skip_apple), (google, args.skip_google), (onedrive, args.skip_onedrive)]
         has_error = any(v is None and not skipped for v, skipped in checks)
-        # low = same name but different size and capture time: never auto-delete
-        doubtful = has_error or apple_conf == "low"
-        safe = bool(found_in) and not doubtful
+        od_how = None
+        if onedrive is True:
+            od_how = onedrive_match(photo.name, photo.stat().st_size, onedrive_idx)
+        status, reason = decide_status(apple, apple_conf, onedrive, od_how, has_error)
+        if status == 'NO' and google is True:  # Google is name-only: never a YES on its own
+            status, reason = 'MAYBE', 'Same name in Google Photos only — verify before deleting'
+        safe = status == 'YES'
+        doubtful = status == 'MAYBE'
 
         results.append({
             'filename':      photo.name,
@@ -749,10 +828,11 @@ def main():
             'google_photos': status_label(google,   args.skip_google),
             'onedrive':      status_label(onedrive, args.skip_onedrive),
             'found_in':      ', '.join(found_in) if found_in else '—',
-            'safe_to_delete': 'YES' if safe else ('MAYBE' if found_in and doubtful else 'NO'),
+            'safe_to_delete': status,
+            'status_reason': reason,
         })
 
-        icon = 'OK' if safe else ('?' if found_in and doubtful else 'NO')
+        icon = 'OK' if safe else ('?' if doubtful else 'NO')
         print(f"[{i:>4}/{len(photos)}] [{icon}] {photo.name}")
 
     # ── Write output ──────────────────────────────────────────────────────────

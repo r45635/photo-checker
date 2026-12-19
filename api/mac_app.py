@@ -9,6 +9,8 @@ thread and an NSApplication on the main thread:
   click Dock icon  → open the browser again (applicationShouldHandleReopen)
   Quit (⌘Q, Dock)  → stop the server, exit
   no Full Disk Access → explain once, with a button to the right Settings pane
+  Photos access not yet decided → ask macOS for it now (since macOS 27 reading
+    the library needs it even with Full Disk Access); denied → explain + Settings
 
 Dev runs (`python api/main.py`) don't use it; see main.py's entry point.
 """
@@ -22,6 +24,36 @@ import uvicorn
 
 
 FDA_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+PHOTOS_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos"
+
+
+def _alert(AppKit, title: str, text: str, settings_url: str) -> None:
+    AppKit.NSApp.activateIgnoringOtherApps_(True)
+    alert = AppKit.NSAlert.alloc().init()
+    alert.setMessageText_(title)
+    alert.setInformativeText_(text)
+    alert.addButtonWithTitle_("Open Settings")
+    alert.addButtonWithTitle_("Later")
+    if alert.runModal() == AppKit.NSAlertFirstButtonReturn:
+        AppKit.NSWorkspace.sharedWorkspace().openURL_(AppKit.NSURL.URLWithString_(settings_url))
+
+
+def _ensure_photos_access(AppKit, status: str, log) -> None:
+    """Ask for Photos access at launch, never in the middle of a scan."""
+    if status == "not_determined":
+        import Photos
+
+        def _answered(new_status):
+            log("INFO", f"app: Photos access answered (status {int(new_status)})")
+        log("INFO", "app: asking macOS for Photos access")
+        Photos.PHPhotoLibrary.requestAuthorizationForAccessLevel_handler_(
+            Photos.PHAccessLevelReadWrite, _answered)
+    elif status in ("denied", "limited"):
+        log("WARN", f"app: Photos access is {status} — asking the user")
+        _alert(AppKit, "Photo Checker needs full access to Photos",
+               "To compare your folders with the Apple Photos library, set Photo Checker "
+               "to “Full Access” in System Settings → Privacy & Security → Photos, "
+               "then quit and reopen Photo Checker.", PHOTOS_SETTINGS_URL)
 
 
 def _ask_for_full_disk_access(AppKit) -> None:
@@ -42,7 +74,7 @@ def _ask_for_full_disk_access(AppKit) -> None:
         AppKit.NSWorkspace.sharedWorkspace().openURL_(AppKit.NSURL.URLWithString_(FDA_SETTINGS_URL))
 
 
-def run(app, port: int, log, has_fda=None) -> None:
+def run(app, port: int, log, has_fda=None, photos_status=None) -> None:
     import AppKit
     import objc
     from Foundation import NSObject
@@ -74,6 +106,8 @@ def run(app, port: int, log, has_fda=None) -> None:
             if has_fda is not None and has_fda() is False:
                 log("WARN", "app: no Full Disk Access — asking the user")
                 _ask_for_full_disk_access(AppKit)
+            elif photos_status is not None:
+                _ensure_photos_access(AppKit, photos_status(), log)
 
         @objc.typedSelector(b"Z@:@Z")
         def applicationShouldHandleReopen_hasVisibleWindows_(self, _app, _visible):

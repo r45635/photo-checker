@@ -66,3 +66,36 @@ def test_scan_permission_denied_without_fda(monkeypatch):
     monkeypatch.setattr(main, "has_full_disk_access", lambda: False)
     monkeypatch.setattr(main, "_photos_library_path", lambda: pytest.fail("library touched"))
     assert main._check_photos_permission() == "permission_denied"
+
+
+# ── Photos access (macOS 27: PhotoKit permission needed even with FDA) ─────────
+
+def _access(monkeypatch, fda, status, frozen):
+    monkeypatch.setattr(main.sys, "platform", "darwin")
+    monkeypatch.setattr(main, "has_full_disk_access", lambda: fda)
+    monkeypatch.setattr(main, "photos_authorization", lambda: status)
+    monkeypatch.setattr(main, "_FROZEN", frozen)
+    return main.library_access_problem()
+
+
+@pytest.mark.parametrize("fda,status,frozen,blocked", [
+    (True, "authorized", True, False),
+    (True, "not_determined", True, True),     # app asks at launch; never prompt mid-scan
+    (True, "not_determined", False, False),   # dev run: the editor/terminal answers
+    (True, "limited", True, True),
+    (True, "denied", False, True),
+    (False, "authorized", True, True),        # no Full Disk Access
+    (None, "unknown", True, False),           # undeterminable: don't block
+])
+def test_library_access_problem(monkeypatch, fda, status, frozen, blocked):
+    assert bool(_access(monkeypatch, fda, status, frozen)) is blocked
+
+
+def test_loaders_never_touch_library_without_access(monkeypatch):
+    monkeypatch.setattr(main, "library_access_problem", lambda: "no access")
+    monkeypatch.setattr(main, "_apple_cache", None)
+    monkeypatch.setattr(main, "_sqlite_apple_names", None)
+    monkeypatch.setattr(main, "_sqlite_apple_stems", None)
+    assert main._get_apple_cache() is None
+    assert main._load_sqlite_apple_names() == (set(), set())
+    assert main._sqlite_apple_names is None   # not cached: retried once granted

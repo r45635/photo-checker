@@ -502,15 +502,8 @@ async def onedrive_upload(body: _OneDriveUploadBody) -> StreamingResponse:
                     for rec in records:
                         if rec.get("path") in done:
                             rec["onedrive"] = "yes"
-                            repos = [f for f in ("apple_photos", "google_photos", "onedrive")
-                                     if rec.get(f) == "yes"]
-                            rec["found_in"] = ", ".join(repos) if repos else "—"
-                            has_error = any(rec.get(f) == "error"
-                                            for f in ("apple_photos", "google_photos", "onedrive"))
-                            if repos and not has_error:
-                                rec["safe_to_delete"] = "YES"
-                            elif repos:
-                                rec["safe_to_delete"] = "MAYBE"
+                            rec["onedrive_match"] = "size"  # we uploaded this exact file
+                            _recompute_status(rec)
                     _save_result_file(body.slug, records)
                 except Exception as exc:
                     _log("ERROR", f"onedrive upload patch failed: {exc}")
@@ -997,9 +990,55 @@ def has_full_disk_access() -> bool | None:
         return None
 
 
+FDA_MESSAGE = (
+    "Full Disk Access required. Open System Settings → Privacy & Security → "
+    "Full Disk Access, turn on Photo Checker, then restart it."
+)
+PHOTOS_MESSAGE = (
+    "Photos access required. Answer the macOS prompt with “Allow Full Access”, or open "
+    "System Settings → Privacy & Security → Photos and set Photo Checker to Full Access."
+)
+
+
+def photos_authorization() -> str:
+    """PhotoKit authorization of this process, read WITHOUT prompting:
+    'authorized' | 'not_determined' | 'limited' | 'denied' | 'unknown'.
+
+    Since macOS 27, reading the Photos library — even its SQLite file, even with
+    Full Disk Access — needs this Photos permission; touching the library first
+    raises a consent dialog that blocks the calling thread until answered."""
+    if sys.platform != "darwin":
+        return "authorized"
+    try:
+        import Photos
+        st = int(Photos.PHPhotoLibrary.authorizationStatusForAccessLevel_(
+            Photos.PHAccessLevelReadWrite))
+    except Exception as exc:  # PyObjC Photos missing: cannot tell
+        _log("WARN", f"photos authorization status unavailable: {exc!r}")
+        return "unknown"
+    return {0: "not_determined", 1: "denied", 2: "denied", 3: "authorized", 4: "limited"}.get(st, "unknown")
+
+
+def library_access_problem() -> str | None:
+    """None if the Photos library can be read without a blocking dialog, else the
+    message telling the user what to grant. Never touches the library itself."""
+    if sys.platform != "darwin":
+        return None
+    if has_full_disk_access() is False:
+        return FDA_MESSAGE
+    status = photos_authorization()
+    if status in ("authorized", "unknown"):
+        return None
+    if status in ("denied", "limited"):
+        return PHOTOS_MESSAGE
+    # not_determined: the bundled app asks at launch (mac_app); until answered,
+    # refuse rather than trigger a dialog that would hang the request.
+    return PHOTOS_MESSAGE if _FROZEN else None
+
+
 def _check_photos_permission() -> str:
     """Returns 'ok', 'no_library', or 'permission_denied'."""
-    if sys.platform == "darwin" and has_full_disk_access() is False:
+    if library_access_problem():
         return "permission_denied"
     db = _photos_library_path()
     if db is None:
@@ -1024,6 +1063,8 @@ def _load_sqlite_apple_names() -> tuple[set, set]:
     global _sqlite_apple_names, _sqlite_apple_stems
     if _sqlite_apple_names is not None and _sqlite_apple_stems is not None:
         return _sqlite_apple_names, _sqlite_apple_stems
+    if library_access_problem():
+        return set(), set()  # not cached: retried once access is granted
     _pc_dir = str(_BUNDLE_DIR)
     if _pc_dir not in sys.path:
         sys.path.insert(0, _pc_dir)
@@ -1062,6 +1103,8 @@ def _get_apple_cache() -> dict | None:
     global _apple_cache
     if _apple_cache is not None:
         return _apple_cache
+    if library_access_problem():
+        return None  # not cached: retried once access is granted
     try:
         import osxphotos
         db = osxphotos.PhotosDB()
@@ -1208,6 +1251,8 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
         _check_apple_detail,
         file_capture_time,
         check_onedrive as _check_onedrive,
+        onedrive_match as _onedrive_match,
+        decide_status,
         status_label,
     )
 
@@ -1254,6 +1299,11 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
             )
 
             od_result = _check_onedrive(photo.name, od_index) if od_active else None
+            try:
+                local_size = photo.stat().st_size
+            except OSError:
+                local_size = None
+            od_match = _onedrive_match(photo.name, local_size, od_index) if od_active else None
 
             found_in = []
             if apple is True:
@@ -1262,9 +1312,9 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
                 found_in.append("onedrive")
 
             has_error = (apple is None) or (od_active and od_result is None)
-            # low = name found but size AND capture time differ: likely another photo
-            doubtful = has_error or apple_confidence == "low"
-            safe = bool(found_in) and not doubtful
+            status, status_reason = decide_status(apple, apple_confidence, od_result, od_match, has_error)
+            safe = status == "YES"
+            doubtful = status == "MAYBE"
 
             is_cloud_only = False
             if apple is True:
@@ -1281,7 +1331,9 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
                 "google_photos":     "skipped",
                 "onedrive":          status_label(od_result, not od_active),
                 "found_in":          ", ".join(found_in) if found_in else "—",
-                "safe_to_delete":    "YES" if safe else ("MAYBE" if found_in and doubtful else "NO"),
+                "safe_to_delete":    status,
+                "status_reason":     status_reason,
+                "onedrive_match":    od_match,
                 "match_confidence":  apple_confidence,
                 "match_reason":      apple_reason,
                 "is_cloud_only":     is_cloud_only,
@@ -1311,7 +1363,7 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
             except Exception:
                 pass
             results.append(record)
-            icon = "OK" if safe else ("?" if found_in and doubtful else "NO")
+            icon = "OK" if safe else ("?" if doubtful else "NO")
             print(f"[{i:>4}/{len(photos)}] [{icon}] {photo.name}")
             if on_progress:
                 on_progress(i, len(photos), photo.name)
@@ -1330,15 +1382,14 @@ async def scan(body: ScanBody) -> StreamingResponse:
     if not folder.is_dir():
         raise HTTPException(status_code=400, detail=f"Not a directory: {folder}")
 
-    perm = _check_photos_permission()
+    # Off the event loop: should anything here block (a macOS consent dialog),
+    # only this request waits — the server keeps answering.
+    problem = await asyncio.to_thread(library_access_problem)
+    if problem:
+        raise HTTPException(status_code=403, detail=problem)
+    perm = await asyncio.to_thread(_check_photos_permission)
     if perm == "permission_denied":
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "Full Disk Access required. Open System Settings → Privacy & Security → "
-                "Full Disk Access, add this app, then restart it."
-            ),
-        )
+        raise HTTPException(status_code=403, detail=FDA_MESSAGE)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     folder_str = str(folder)
@@ -1459,21 +1510,7 @@ def patch_record(body: PatchBody) -> dict[str, str]:
             rec["apple_photos"] = "yes"
             rec["match_confidence"] = "high"
             rec["match_reason"] = "Explicitly imported to Apple Photos"
-            # Recompute found_in
-            repos = []
-            for field in ("apple_photos", "google_photos", "onedrive"):
-                if rec.get(field) == "yes":
-                    repos.append(field)
-            rec["found_in"] = ", ".join(repos) if repos else "—"
-            # Only set YES if there are no errors
-            has_error = any(
-                rec.get(f) == "error"
-                for f in ("apple_photos", "google_photos", "onedrive")
-            )
-            if repos and not has_error:
-                rec["safe_to_delete"] = "YES"
-            elif repos:
-                rec["safe_to_delete"] = "MAYBE"
+            _recompute_status(rec)
             matched = True
             break
 
@@ -1482,6 +1519,13 @@ def patch_record(body: PatchBody) -> dict[str, str]:
 
     _save_result_file(body.slug, records)
     return {"status": "patched", "filename": body.filename}
+
+
+def _recompute_status(rec: dict) -> None:
+    """Refresh found_in / safe_to_delete / status_reason after a record changed."""
+    repos = [f for f in ("apple_photos", "google_photos", "onedrive") if rec.get(f) == "yes"]
+    rec["found_in"] = ", ".join(repos) if repos else "—"
+    rec["safe_to_delete"], rec["status_reason"] = _pc().status_from_record(rec)
 
 
 class _PatchImportedBody(BaseModel):
@@ -1504,10 +1548,7 @@ def patch_imported(body: _PatchImportedBody) -> dict[str, int]:
             rec["apple_photos"] = "yes"
             rec["match_confidence"] = "high"
             rec["match_reason"] = "Explicitly imported to Apple Photos"
-            repos = [f for f in ("apple_photos", "google_photos", "onedrive") if rec.get(f) == "yes"]
-            rec["found_in"] = ", ".join(repos) if repos else "—"
-            has_error = any(rec.get(f) == "error" for f in ("apple_photos", "google_photos", "onedrive"))
-            rec["safe_to_delete"] = "YES" if (repos and not has_error) else ("MAYBE" if repos else "NO")
+            _recompute_status(rec)
             patched += 1
     _save_result_file(body.slug, records)
     return {"patched": patched}
@@ -1754,7 +1795,7 @@ if __name__ == "__main__":
         except Exception as exc:  # PyObjC missing: fall back to a plain server
             _log("WARN", f"native app shell unavailable ({exc!r}) — running headless")
         else:
-            mac_app.run(app, port, _log, has_full_disk_access)
+            mac_app.run(app, port, _log, has_full_disk_access, photos_authorization)
             raise SystemExit(0)
     if STATIC_DIR.exists() and os.environ.get("PHOTO_CHECKER_NO_BROWSER") != "1":
         # Production mode: serve UI + API on one port, open the browser on it

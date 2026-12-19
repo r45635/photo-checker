@@ -63,6 +63,7 @@ a = Analysis(
         "objc",
         "AppKit",
         "Foundation",
+        "Photos",
         # misc
         "send2trash",
         "multipart",
@@ -118,6 +119,9 @@ app_bundle = BUNDLE(
         "NSHighResolutionCapable": True,
         "NSAppleEventsUsageDescription": "Photo Checker uses Apple Events to control Photos.app.",
         "NSAppleScriptEnabled": True,
+        # macOS 27: reading the Photos library needs PhotoKit authorization even with
+        # Full Disk Access; requesting it without this key crashes the app.
+        "NSPhotoLibraryUsageDescription": "Photo Checker reads your Photos library to tell which of your local photos are already in it.",
         # Full Disk Access is required for osxphotos — prompt the user if needed
         "NSDesktopFolderUsageDescription": "Photo Checker needs access to read your photo library.",
         "NSDocumentsFolderUsageDescription": "Photo Checker needs access to read your photos.",
