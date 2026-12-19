@@ -643,16 +643,35 @@ def _fetch_onedrive_filenames(remote: str, path: str = '', on_progress=None) -> 
 ONEDRIVE_AUTO_REFRESH_HRS = 1
 
 
-def onedrive_cache_info(remote: str, path: str = '') -> dict | None:
-    """{'fetched_at': iso, 'age_hours': float, 'count': int} of the cached index for
-    this remote/path, or None if there is no usable cache (missing, old format,
-    other remote or folder). Never calls rclone."""
+ONEDRIVE_UPLOAD_PATH = 'PhotoChecker'  # where the app uploads (config onedrive.upload_path)
+
+
+def onedrive_extra_paths(path: str, upload_path: str | None = ONEDRIVE_UPLOAD_PATH) -> list[str]:
+    """Folders to index besides `path`: the app's upload folder, unless the index
+    already covers it (whole drive, same folder, or a subfolder of `path`).
+    Without it, photos uploaded by the app would read as missing from OneDrive."""
+    path = (path or '').strip().strip('/')
+    up = (upload_path or '').strip().strip('/')
+    if not path or not up or up == path or up.startswith(path + '/'):
+        return []
+    return [up]
+
+
+def _cache_matches(cached: dict, remote: str, path: str, extra_paths) -> bool:
+    return (cached.get('version') == ONEDRIVE_CACHE_VERSION
+            and cached.get('remote') == remote and cached.get('path', '') == path
+            and list(cached.get('extra_paths', [])) == list(extra_paths))
+
+
+def onedrive_cache_info(remote: str, path: str = '', extra_paths=()) -> dict | None:
+    """{'fetched_at': iso, 'age_hours': float, 'count': int, 'paths': [...]} of the
+    cached index for this remote/folders, or None if there is no usable cache
+    (missing, old format, other remote or folders). Never calls rclone."""
     try:
         cached = json.loads(ONEDRIVE_CACHE_FILE.read_text())
     except (OSError, ValueError):
         return None
-    if (cached.get('version') != ONEDRIVE_CACHE_VERSION
-            or cached.get('remote') != remote or cached.get('path', '') != path):
+    if not _cache_matches(cached, remote, path, extra_paths):
         return None
     try:
         fetched = datetime.fromisoformat(cached['fetched_at'])
@@ -662,23 +681,40 @@ def onedrive_cache_info(remote: str, path: str = '') -> dict | None:
         'fetched_at': cached['fetched_at'],
         'age_hours':  round((datetime.now() - fetched).total_seconds() / 3600, 2),
         'count':      len(cached.get('files', {})),
+        'paths':      [path, *extra_paths],
     }
 
 
-def onedrive_needs_refresh(remote: str, path: str = '') -> bool:
+def onedrive_cache_add(remote: str, name: str, size: int) -> None:
+    """Record a file just uploaded by the app in the cached index (any folder
+    set), so a scan before the next rebuild already sees it. Best effort."""
+    try:
+        cached = json.loads(ONEDRIVE_CACHE_FILE.read_text())
+        if cached.get('version') != ONEDRIVE_CACHE_VERSION or cached.get('remote') != remote:
+            return
+        cached['files'].setdefault(_nfc(name).lower(), []).append(int(size))
+        ONEDRIVE_CACHE_FILE.write_text(json.dumps(cached))
+    except (OSError, ValueError, KeyError):
+        pass
+
+
+def onedrive_needs_refresh(remote: str, path: str = '', extra_paths=()) -> bool:
     """True when a scan should rebuild the index first (none, or too old)."""
-    info = onedrive_cache_info(remote, path)
+    info = onedrive_cache_info(remote, path, extra_paths)
     return info is None or info['age_hours'] >= ONEDRIVE_AUTO_REFRESH_HRS
 
 
 def load_onedrive_filenames(remote: str = ONEDRIVE_REMOTE,
                             path: str = '',
                             force_refresh: bool = False,
-                            on_progress=None) -> dict | None:
+                            on_progress=None,
+                            extra_paths=()) -> dict | None:
     """Return the cached OneDrive index {name: [sizes]}, refreshing if stale/missing.
 
-    `path` optionally limits indexing to a subfolder. Returns None (skip) if rclone
-    is unavailable or the remote is not configured.
+    `path` optionally limits indexing to a subfolder; `extra_paths` are indexed
+    too and merged (the app's upload folder, see onedrive_extra_paths). A missing
+    extra folder is skipped, not an error. Returns None (skip) if rclone is
+    unavailable or the remote is not configured.
     """
     if not rclone_available():
         print("  WARNING: rclone not installed — skipping OneDrive. See README.")
@@ -690,8 +726,7 @@ def load_onedrive_filenames(remote: str = ONEDRIVE_REMOTE,
     try:
         if not force_refresh and ONEDRIVE_CACHE_FILE.exists():
             cached = json.loads(ONEDRIVE_CACHE_FILE.read_text())
-            if (cached.get('version') == ONEDRIVE_CACHE_VERSION
-                    and cached.get('remote') == remote and cached.get('path', '') == path):
+            if _cache_matches(cached, remote, path, extra_paths):
                 age = datetime.now() - datetime.fromisoformat(cached['fetched_at'])
                 if age < timedelta(hours=ONEDRIVE_CACHE_TTL_HRS):
                     files = cached['files']
@@ -702,13 +737,23 @@ def load_onedrive_filenames(remote: str = ONEDRIVE_REMOTE,
         scope = f"{remote}:{path}" if path else f"{remote}: (whole drive)"
         print(f"  OneDrive: indexing {scope} via rclone (first run can take minutes)…")
         files = _fetch_onedrive_filenames(remote, path=path, on_progress=on_progress)
+        for extra in extra_paths:
+            try:
+                more = _fetch_onedrive_filenames(remote, path=extra)
+            except Exception as e:  # e.g. the upload folder does not exist yet
+                print(f"  OneDrive: {remote}:{extra} not indexed ({e}).")
+                continue
+            for name, sizes in more.items():
+                files.setdefault(name, []).extend(sizes)
+            print(f"  OneDrive: + {remote}:{extra} ({len(more):,} names).")
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         ONEDRIVE_CACHE_FILE.write_text(json.dumps({
-            'version':    ONEDRIVE_CACHE_VERSION,
-            'fetched_at': datetime.now().isoformat(),
-            'remote':     remote,
-            'path':       path,
-            'files':      files,
+            'version':     ONEDRIVE_CACHE_VERSION,
+            'fetched_at':  datetime.now().isoformat(),
+            'remote':      remote,
+            'path':        path,
+            'extra_paths': list(extra_paths),
+            'files':       files,
         }))
         print(f"  OneDrive: {len(files):,} files indexed and cached.")
         return files

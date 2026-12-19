@@ -38,6 +38,7 @@ A macOS tool that scans a local folder of photos and checks — by filename — 
   from disk without going through the app (trash/move from the app does not count), in red when some
   were not confirmed backed up (`NO`/`MAYBE`). The list survives later re-scans until you click **Vu**,
   and exports as CSV. A folder emptied since its last scan still produces a (empty) result with that list.
+  The results list shows a ⚠ badge on every result that has such files.
 
 ---
 
@@ -143,7 +144,9 @@ OneDrive**, and scan. The first scan indexes your entire OneDrive filename list 
 A scan **rebuilds the index itself when it is older than 1 h** (`ONEDRIVE_AUTO_REFRESH_HRS`), so
 files uploaded or restored meanwhile are not reported missing; the Scan dialog shows the index age
 and a *Rafraîchir l'index* checkbox to force or skip it. **Re-scan** from the sidebar reuses the
-options of the last scan of that folder (subfolders, OneDrive). The listing carries each file's **size** at no extra cost: a OneDrive
+options of the last scan of that folder (subfolders, OneDrive). When a subfolder is set, the app's
+**upload folder** (`upload_path`, default `PhotoChecker`) is indexed with it, and each upload is
+added to the cached index at once, so photos the app sent to OneDrive are recognised by later scans. The listing carries each file's **size** at no extra cost: a OneDrive
 file with the same name but another size (another photo, or an edited/re-encoded version) does not
 count as a backup — the photo stays `MAYBE` and can be uploaded. An optional **subfolder** field limits indexing to e.g. `Images` so a huge
 drive isn't walked in full.
@@ -296,7 +299,9 @@ Matching is **filename-based**, not hash-based — hashes change when metadata i
 
 **Fingerprint fallback**: for Apple Photos, the SHA-1 fingerprint stored in the Photos DB is checked as a secondary signal when the filename doesn't match (catches files that were renamed after import) — only when the original is on disk.
 
-**Renamed in Photos** (size + capture time): when no name matches, the scan looks the photo up by what Photos stores for every asset. Same byte size **and** same capture time (±2 s) → found under another name (`medium`, YES, e.g. a `WhatsApp Image …` copy of `IMG_0420.JPG`). Same capture second with another size (resized / re-encoded copy), or same size (≥ 50 kB) with no comparable date → a lead only (`low`, MAYBE). The record keeps the name it has in Photos (`apple_name`); the detail panel names it and shows its Photos preview when osxphotos can see the asset.
+**Renamed in Photos** (size + capture time): when no name matches, the scan looks the photo up by what Photos stores for every asset. Same byte size **and** same capture time (±2 s) → found under another name (`medium`, YES, e.g. a `WhatsApp Image …` copy of `IMG_0420.JPG`). Same capture second with another size (resized / re-encoded copy), or same size (≥ 50 kB) with no comparable date → a lead only (`low`, MAYBE). The record keeps the name it has in Photos (`apple_name`); the detail panel names it and shows its Photos preview.
+
+**Photos previews without osxphotos**: on macOS 27 osxphotos misses some assets (e.g. photos the app imported). The detail panel then reads the asset straight from `Photos.sqlite` (same name rules as the scan; among homonyms, the one with the backup's byte size) and draws its preview from the library's own derivatives (`resources/derivatives/…/<UUID>_*`), which stay local even with Optimize Mac Storage. It also gets the UUID, so **Open in Photos** works.
 
 **Visual duplicate detection**: Apple Photos uses perceptual AI to detect duplicate photos during import, even when filenames and file sizes differ (e.g., a JPEG re-export of a HEIC). When Photos silently skips an import (empty stdout, exit 0), the tool correctly treats this as `already_in_photos` — a successful match.
 

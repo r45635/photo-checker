@@ -224,7 +224,7 @@ export interface OnedriveStatus {
   remote: string | null
   path: string
   configured: boolean
-  index: { fetched_at: string; age_hours: number; count: number } | null
+  index: { fetched_at: string; age_hours: number; count: number; paths: string[] } | null
   auto_refresh_hours: number
 }
 

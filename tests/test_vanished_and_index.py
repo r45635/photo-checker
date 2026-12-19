@@ -183,3 +183,70 @@ def test_do_scan_refresh_decision(tmp_path, monkeypatch, requested, stale, expec
                       refresh_onedrive=requested, scan_info=info)
     assert pc.load_onedrive_filenames.call_args.kwargs["force_refresh"] is expected
     assert info["onedrive_index_at"] == "2026-12-19T06:00:00"
+
+
+# ── upload folder indexed with the scanned folder ─────────────────────────────
+
+@pytest.mark.parametrize("path,upload,expected", [
+    ("Images", "PhotoChecker", ["PhotoChecker"]),
+    ("Images", None, ["PhotoChecker"]),               # default upload folder
+    ("", "PhotoChecker", []),                         # whole drive covers it
+    ("Images", "Images", []),
+    ("Images", "Images/PhotoChecker", []),            # inside the indexed folder
+    ("/Images/", "/PhotoChecker/", ["PhotoChecker"]),
+])
+def test_onedrive_extra_paths(path, upload, expected):
+    if upload is None:
+        assert real_pc.onedrive_extra_paths(path) == expected
+    else:
+        assert real_pc.onedrive_extra_paths(path, upload) == expected
+
+
+@pytest.fixture
+def od(tmp_path, monkeypatch):
+    monkeypatch.setattr(real_pc, "ONEDRIVE_CACHE_FILE", tmp_path / "od.json")
+    monkeypatch.setattr(real_pc, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(real_pc, "rclone_available", lambda: True)
+    monkeypatch.setattr(real_pc, "onedrive_remotes", lambda: ["onedrive"])
+    listings = {"Images": {"a.jpg": [1], "same.jpg": [5]}, "PhotoChecker": {"up.jpg": [2], "same.jpg": [6]}}
+    calls = []
+
+    def fake_fetch(remote, path="", on_progress=None):
+        calls.append(path)
+        if path not in listings:
+            raise RuntimeError("rclone lsf exited with code 3")
+        return {k: list(v) for k, v in listings[path].items()}
+
+    monkeypatch.setattr(real_pc, "_fetch_onedrive_filenames", fake_fetch)
+    return listings, calls
+
+
+def test_index_merges_upload_folder(od):
+    _, calls = od
+    files = real_pc.load_onedrive_filenames("onedrive", "Images", extra_paths=["PhotoChecker"])
+    assert files["up.jpg"] == [2] and files["a.jpg"] == [1]
+    assert sorted(files["same.jpg"]) == [5, 6]
+    assert calls == ["Images", "PhotoChecker"]
+    info = real_pc.onedrive_cache_info("onedrive", "Images", ["PhotoChecker"])
+    assert info["count"] == 3 and info["paths"] == ["Images", "PhotoChecker"]
+
+
+def test_missing_upload_folder_is_skipped_not_fatal(od):
+    files = real_pc.load_onedrive_filenames("onedrive", "Images", extra_paths=["Nope"])
+    assert files is not None and "a.jpg" in files
+
+
+def test_cache_without_upload_folder_is_rebuilt(od):
+    _, calls = od
+    real_pc.load_onedrive_filenames("onedrive", "Images")
+    assert real_pc.onedrive_cache_info("onedrive", "Images", ["PhotoChecker"]) is None
+    real_pc.load_onedrive_filenames("onedrive", "Images", extra_paths=["PhotoChecker"])
+    assert calls == ["Images", "Images", "PhotoChecker"]          # not served from the old cache
+
+
+def test_cache_add_records_an_upload(od):
+    real_pc.load_onedrive_filenames("onedrive", "Images", extra_paths=["PhotoChecker"])
+    real_pc.onedrive_cache_add("onedrive", "New Photo.JPG", 42)
+    files = real_pc.load_onedrive_filenames("onedrive", "Images", extra_paths=["PhotoChecker"])
+    assert files["new photo.jpg"] == [42]
+    assert real_pc.onedrive_match("New Photo.JPG", 42, files) == "size"

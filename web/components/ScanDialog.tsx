@@ -470,7 +470,7 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
                     <div style={{ fontSize: "0.75rem", lineHeight: 1.5 }}>
                       <p style={{ margin: "0 0 6px 0", color: odStatus.index ? "#94a3b8" : "#f59e0b" }}>
                         {odStatus.index
-                          ? <>Index OneDrive : {odStatus.index.count.toLocaleString()} fichiers, mis à jour {formatAge(odStatus.index.age_hours)}.</>
+                          ? <>Index OneDrive ({odStatus.index.paths.map((p) => p || "tout le drive").join(" + ")}) : {odStatus.index.count.toLocaleString("fr-CA")} noms, mis à jour {formatAge(odStatus.index.age_hours)}.</>
                           : <>⚠ Pas encore d&apos;index pour {odPath ? `"${odPath}"` : "tout OneDrive"} : le premier scan l&apos;établit (quelques minutes pour un gros dossier).</>}
                       </p>
                       {odStatus.index && (

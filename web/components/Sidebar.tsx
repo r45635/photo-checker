@@ -323,7 +323,22 @@ export default function Sidebar({
                       onMouseEnter={(e) => { if (!active) e.currentTarget.style.color = "#e2e8f0" }}
                       onMouseLeave={(e) => { if (!active) e.currentTarget.style.color = "#94a3b8" }}
                     >
-                      <p className="text-sm truncate">{displayName}</p>
+                      <p className="text-sm truncate flex items-center gap-1.5">
+                        <span className="truncate">{displayName}</span>
+                        {!!r.vanished && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 text-[10px] font-semibold leading-4"
+                            style={{
+                              background: r.vanished_unbacked ? "rgba(244,63,94,0.15)" : "rgba(245,158,11,0.15)",
+                              color: r.vanished_unbacked ? "#f43f5e" : "#f59e0b",
+                            }}
+                            title={`${r.vanished} fichier(s) disparu(s) depuis le scan précédent` +
+                              (r.vanished_unbacked ? `, dont ${r.vanished_unbacked} sauvegardé(s) nulle part` : "")}
+                          >
+                            ⚠ {r.vanished_unbacked || r.vanished}
+                          </span>
+                        )}
+                      </p>
                       {(isDuplicate || r.scan_date) && (
                         <p className="text-xs truncate" style={{ color: "#4a6080" }}>
                           {isDuplicate ? r.folder : r.scan_date ? formatIso(r.scan_date) : ""}

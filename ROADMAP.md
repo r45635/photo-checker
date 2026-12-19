@@ -133,6 +133,9 @@ Graph API path was dropped in favour of the `rclone` CLI (built-in OAuth, no Azu
 - [x] Vanished-files alert between two scans of a folder
 - [x] OneDrive index auto-refresh after 1 h + age shown in the Scan dialog; Re-scan keeps the last options
 - [x] Next.js 16 / React 19 (clears all npm advisories)
+- [x] Photos preview from Photos.sqlite + derivatives when osxphotos misses the asset
+- [x] Upload folder indexed with the scanned OneDrive folder; uploads added to the cached index
+- [x] ⚠ badge on results with vanished files
 
 ### Scaling the photo grid further (optional, if needed)
 The grid currently stays smooth via `content-visibility` + `React.memo` with **no added
@@ -149,8 +152,6 @@ grid/headers/shift-select rework, so it's deferred until a real need appears.
 | Limitation | Impact | Resolution |
 |---|---|---|
 | Renamed files without EXIF date and under 50 kB | Not detected (size alone is too common) | — |
-| osxphotos does not see every asset on macOS 27 | No Photos preview for some matches (verdict unaffected: read from Photos.sqlite) | Thumbnail from Photos.sqlite / derivatives directly |
 | Google cache is 24 h | Stale if you upload during the day | `--refresh-cache` flag exists; add UI button |
-| OneDrive uploads land in `PhotoChecker/`, not the indexed folder | A later scan indexing e.g. `Images` won't see them until re-indexed | Session record is patched immediately; future: union `path` + `upload_path` in the index |
 | Uploaded photos not auto-added to Apple Photos (and vice-versa) | Backup to one source doesn't fill the other | Use the per-source batch actions to complete both |
 | Apple Photos visual duplicate detection is opaque | Photos silently skips AI-detected duplicates — we can't tell which existing photo it matched | No bypass available via public API; treated as `already_in_photos` |

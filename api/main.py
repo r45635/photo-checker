@@ -313,6 +313,12 @@ class _OneDriveConfigBody(BaseModel):
     path: str = ""   # optional subfolder to limit indexing (e.g. "Images")
 
 
+def _od_extra_paths(od_cfg: dict) -> list[str]:
+    """OneDrive folders indexed besides `path`: the upload folder (see photo_checker)."""
+    pc = _pc()
+    return pc.onedrive_extra_paths(od_cfg.get("path", ""), od_cfg.get("upload_path") or pc.ONEDRIVE_UPLOAD_PATH)
+
+
 def _pc():
     """Import photo_checker lazily (works in dev and when bundled)."""
     _pc_dir = str(_BUNDLE_DIR)
@@ -341,7 +347,8 @@ def onedrive_status() -> dict:
         "path":             od_cfg.get("path", ""),
         "configured":       ok,
         # Cached index for this remote/folder: {fetched_at, age_hours, count} or None
-        "index":            pc.onedrive_cache_info(selected, od_cfg.get("path", "")) if ok else None,
+        "index":            pc.onedrive_cache_info(selected, od_cfg.get("path", ""),
+                                                   _od_extra_paths(od_cfg)) if ok else None,
         "auto_refresh_hours": pc.ONEDRIVE_AUTO_REFRESH_HRS,
     }
 
@@ -372,7 +379,8 @@ def onedrive_refresh() -> dict:
         remote = remotes[0]
     if not remote:
         raise HTTPException(status_code=400, detail="No OneDrive remote configured")
-    names = _pc().load_onedrive_filenames(remote=remote, path=od_cfg.get("path", ""), force_refresh=True)
+    names = _pc().load_onedrive_filenames(remote=remote, path=od_cfg.get("path", ""), force_refresh=True,
+                                          extra_paths=_od_extra_paths(od_cfg))
     if names is None:
         raise HTTPException(status_code=400, detail="rclone unavailable or remote not configured")
     return {"ok": True, "count": len(names)}
@@ -496,7 +504,7 @@ async def onedrive_upload(body: _OneDriveUploadBody) -> StreamingResponse:
     if not pc.rclone_available():
         raise HTTPException(status_code=400, detail="rclone not installed")
     remote = _resolve_onedrive_remote()
-    dest_dir = (_load_config().get("onedrive", {}).get("upload_path") or "PhotoChecker").strip().strip("/")
+    dest_dir = (_load_config().get("onedrive", {}).get("upload_path") or pc.ONEDRIVE_UPLOAD_PATH).strip().strip("/")
 
     paths = [Path(p) for p in body.paths]
     q: _queue.Queue = _queue.Queue()
@@ -516,6 +524,7 @@ async def onedrive_upload(body: _OneDriveUploadBody) -> StreamingResponse:
                     dest_name = pc._unique_dest_name(src.name, taken)
                     taken.add(_nfc(dest_name).lower())
                     pc.onedrive_upload(remote, dest_dir, src, dest_name)
+                    pc.onedrive_cache_add(remote, dest_name, src.stat().st_size)
                     succeeded.append(str(src))
                 except HTTPException as exc:
                     errors.append({"path": str(src), "error": exc.detail})
@@ -981,7 +990,17 @@ def get_apple_thumbnail(filename: str = Query(...), size: int = Query(400), path
     """Return a JPEG thumbnail sourced from the Apple Photos library."""
     photo = _find_apple_photo(filename, backup_path=path)
     if photo is None:
-        raise HTTPException(status_code=404, detail="Photo not found in Apple Photos library")
+        # osxphotos does not see every asset (macOS 27): read Photos.sqlite instead
+        asset = _sqlite_asset(filename, backup_path=path)
+        src = _sqlite_asset_source(asset) if asset else None
+        if src is None:
+            raise HTTPException(status_code=404, detail="Photo not found in Apple Photos library"
+                                if asset is None else "No local preview for this photo")
+        jpeg_bytes = (_video_thumbnail if src[1] else _image_thumbnail)(src[0], size)
+        if jpeg_bytes is None:
+            raise HTTPException(status_code=500, detail="Failed to generate thumbnail")
+        return Response(content=jpeg_bytes, media_type="image/jpeg",
+                        headers={"Cache-Control": "public, max-age=3600"})
 
     # Prefer derivative files (pre-cached JPEG previews, much smaller/faster than originals).
     # Fall back to the original only when no derivative is locally available.
@@ -1152,6 +1171,96 @@ def _sqlite_name_found(filename: str) -> bool:
     return False
 
 
+_CORE_DATA_EPOCH = 978307200  # 2001-01-01 UTC, the epoch of Photos.sqlite timestamps
+_IMAGE_DERIVATIVE_EXTS = {".jpeg", ".jpg", ".heic", ".png"}
+
+
+def _sqlite_asset(filename: str, backup_path: str | None = None) -> dict[str, Any] | None:
+    """The Photos asset for `filename`, read straight from Photos.sqlite.
+
+    Used when osxphotos misses an asset (it does on macOS 27, e.g. for photos the
+    app imported): same name rules as the scan (exact, copy suffix either way,
+    then same stem). Among homonyms, prefers the one with the backup's byte size.
+    Returns {uuid, filename, directory, date, favorite, kind, size} or None."""
+    import sqlite3
+    if library_access_problem():
+        return None
+    db = _photos_library_path()
+    if db is None:
+        return None
+    p = Path(filename)
+    keys = [_nfc(filename)]
+    stripped = _strip_copy_suffix(p.stem)
+    if stripped != p.stem:
+        keys.append(_nfc(stripped + p.suffix))
+    keys.append(_nfc(p.stem + " - Copy" + p.suffix))
+    want_size = None
+    if backup_path:
+        try:
+            want_size = Path(backup_path).stat().st_size
+        except OSError:
+            pass
+    sql = """SELECT a.ZUUID, a.ZFILENAME, a.ZDIRECTORY, a.ZDATECREATED, a.ZFAVORITE,
+                    a.ZKIND, aa.ZORIGINALFILESIZE, aa.ZEXIFTIMESTAMPSTRING, aa.ZTIMEZONEOFFSET
+             FROM ZASSET a JOIN ZADDITIONALASSETATTRIBUTES aa ON aa.ZASSET = a.Z_PK
+             WHERE a.ZTRASHEDSTATE = 0 AND {cond}"""
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            rows: list = []
+            for k in keys:
+                rows = con.execute(sql.format(cond="aa.ZORIGINALFILENAME = ? COLLATE NOCASE"), (k,)).fetchall()
+                if rows:
+                    break
+            if not rows:  # cross-format: IMG_1495.JPG ↔ IMG_1495.HEIC
+                pattern = _nfc(p.stem).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + ".%"
+                rows = con.execute(sql.format(cond="aa.ZORIGINALFILENAME LIKE ? ESCAPE '\\'"),
+                                   (pattern,)).fetchall()
+        finally:
+            con.close()
+    except Exception as exc:
+        _log("WARN", f"Photos.sqlite lookup failed for {filename}: {exc}")
+        return None
+    if not rows:
+        return None
+    row = next((r for r in rows if want_size and r[6] == want_size), rows[0])
+    uuid, zfile, zdir, created, fav, kind, size, exif_ts, tz = row
+    # Capture time as the camera saw it (photo's own local time), like the scan:
+    # not converted to this Mac's timezone.
+    local = _pc()._apple_local_time(exif_ts, created, tz)
+    date = local.replace(":", "-", 2).replace(" ", "T") if local else None
+    return {"uuid": uuid, "filename": zfile, "directory": zdir, "date": date,
+            "favorite": bool(fav), "kind": kind, "size": size}
+
+
+def _sqlite_asset_source(asset: dict[str, Any]) -> tuple[Path, bool] | None:
+    """(file, is_video) to draw a preview of a Photos asset from, without osxphotos.
+
+    Photos keeps its previews ("derivatives") on disk even with Optimize Mac
+    Storage: resources/derivatives/<U>/<UUID>_1_*.jpeg and
+    resources/derivatives/masters/<U>/<UUID>_4_*.jpeg, U = first UUID char.
+    Takes the largest image derivative; else the original if it is local."""
+    db = _photos_library_path()
+    if db is None or not asset.get("uuid"):
+        return None
+    lib = db.parent.parent
+    uuid = asset["uuid"]
+    u = uuid[0]
+    cands: list[Path] = []
+    for d in (lib / "resources" / "derivatives" / u, lib / "resources" / "derivatives" / "masters" / u):
+        try:
+            cands += [c for c in d.glob(f"{uuid}_*") if c.suffix.lower() in _IMAGE_DERIVATIVE_EXTS]
+        except OSError:
+            pass
+    if cands:
+        return max(cands, key=lambda c: c.stat().st_size), False
+    if asset.get("directory") and asset.get("filename"):
+        orig = lib / "originals" / asset["directory"] / asset["filename"]
+        if orig.exists():
+            return orig, orig.suffix.lower() in VIDEO_EXTENSIONS
+    return None
+
+
 def _get_apple_cache() -> dict | None:
     """Lazy-load and cache the PhotosDB name+fingerprint+uuid indexes."""
     global _apple_cache
@@ -1262,7 +1371,17 @@ def get_apple_info(filename: str = Query(...), path: str | None = Query(None)) -
     """Return Apple Photos metadata for a filename, or null if not found."""
     photo = _find_apple_photo(filename, backup_path=path)
     if photo is None:
-        # osxphotos missed it — fall back to the same direct SQLite check the scan uses
+        # osxphotos missed it — read the asset straight from Photos.sqlite (gives the
+        # UUID, so the UI can show its preview and open it in Photos)
+        asset = _sqlite_asset(filename, backup_path=path)
+        if asset is not None:
+            src = _sqlite_asset_source(asset)
+            return {
+                "uuid": asset["uuid"], "date": asset["date"], "albums": [], "keywords": [],
+                "favorite": asset["favorite"], "ismissing": False,
+                "iscloudasset": False,
+                "has_local_copy": bool(src and "originals" in src[0].parts),
+            }
         if _sqlite_name_found(filename):
             return {
                 "uuid": None, "date": None, "albums": [], "keywords": [],
@@ -1332,14 +1451,16 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
         od_index = None
         if onedrive and od_remote:
             pc = _pc()
-            refresh = (pc.onedrive_needs_refresh(od_remote, od_path)
+            od_extra = _od_extra_paths(_od_cfg)
+            refresh = (pc.onedrive_needs_refresh(od_remote, od_path, od_extra)
                        if refresh_onedrive is None else refresh_onedrive)
             if on_progress:
                 on_progress(0, len(photos), "Refreshing the OneDrive index (1–2 min)…" if refresh
                             else "Loading the OneDrive index…")
-            od_index = load_onedrive_filenames(remote=od_remote, path=od_path, force_refresh=refresh)
+            od_index = load_onedrive_filenames(remote=od_remote, path=od_path, force_refresh=refresh,
+                                               extra_paths=od_extra)
             if scan_info is not None:
-                info = pc.onedrive_cache_info(od_remote, od_path)
+                info = pc.onedrive_cache_info(od_remote, od_path, od_extra)
                 scan_info["onedrive_index_at"] = info["fetched_at"] if info else None
         print()
 
