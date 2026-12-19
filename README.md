@@ -210,7 +210,8 @@ out of the box), starts the backend, and opens the browser on it automatically (
    is not enough). Until then a scan answers at once with what to grant, instead of freezing on a
    dialog. Change it later in System Settings → Privacy & Security → **Photos**.
    The app lives in the Dock: **click its icon** to reopen the UI if you closed the tab, **⌘Q** stops it.
-   A locally rebuilt app is a new binary for macOS: re-enable Full Disk Access after each rebuild.
+   Grants survive rebuilds only if the app is signed with a real identity (see *Build locally*);
+   an ad-hoc build is a new app for macOS each time, and the grants must be given again.
 5. **OneDrive** (optional): in the scan dialog, expand **Cloud sources** → **Connect OneDrive**
    → log in once in the browser. Nothing else to install.
 
@@ -228,9 +229,18 @@ The [`release.yml`](.github/workflows/release.yml) workflow runs on macOS, build
 ### Build locally
 
 ```bash
-./build.sh                 # → dist/Photo Checker.app
+./build.sh                 # → dist/Photo Checker.app (signed)
+./build.sh --install       # same, then quits the running app and replaces /Applications/Photo Checker.app
 ./scripts/package_dmg.sh   # → dist/PhotoChecker-<version>.dmg
 ```
+
+**Signing, so permissions survive rebuilds.** macOS ties Full Disk Access and Photos grants to the
+app's *designated requirement*. `build.sh` signs with `$PHOTO_CHECKER_SIGN_ID` (identity name or
+SHA-1), else the first valid **Apple Development** identity in the keychain (the free one Xcode
+creates for any Apple ID). The requirement then names the certificate, not the binary's hash, so
+every later rebuild keeps the grants, and so does renewing the certificate under the same name.
+With no identity it falls back to ad-hoc and warns: then macOS asks again after each rebuild.
+Switching an existing install from ad-hoc to signed costs one last Photos prompt.
 
 Prerequisites: a Python venv with `requirements.txt` installed, Node.js 18+, and `rclone`
 on PATH (`brew install rclone`) so it gets bundled.
