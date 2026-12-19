@@ -34,6 +34,10 @@ A macOS tool that scans a local folder of photos and checks — by filename — 
 - **Filter by source** in the main UI: *Both · Apple only · OneDrive only · Neither* — with a source badge (◉ Apple / ☁ OneDrive) on every thumbnail
 - **Complete a backup in either direction**: select photos and **import to Apple Photos** (those not yet in Apple) or **upload to OneDrive** (those not yet in OneDrive), plus **move to Trash** / **force-move**. Available actions adapt to each photo's actual per-source presence.
 - Results are stored as JSON locally and browsable across sessions
+- **Vanished-files alert**: re-scanning a folder lists the files of the previous scan that are gone
+  from disk without going through the app (trash/move from the app does not count), in red when some
+  were not confirmed backed up (`NO`/`MAYBE`). The list survives later re-scans until you click **Vu**,
+  and exports as CSV. A folder emptied since its last scan still produces a (empty) result with that list.
 
 ---
 
@@ -44,7 +48,7 @@ photo_checker/
 ├── photo_checker.py      # Core scan logic (filename matching, Apple Photos via osxphotos)
 ├── api/
 │   └── main.py           # FastAPI backend — scan, import, delete, thumbnails, Apple info, logs
-├── web/                  # Next.js 14 frontend (TypeScript, Tailwind)
+├── web/                  # Next.js 16 / React 19 frontend (TypeScript, Tailwind)
 │   ├── app/page.tsx      # Main page — grid, filters, batch selection, keyboard shortcuts
 │   ├── components/
 │   │   ├── Sidebar.tsx   # Results list, filters, sort, subfolder nav, server logs button
@@ -135,8 +139,11 @@ rclone lsd onedrive:
 
 Then in the app's **Scan** dialog, expand **Cloud sources**, tick **Check against
 OneDrive**, and scan. The first scan indexes your entire OneDrive filename list once
-(this can take a few minutes on large drives; ~90 s for 67k files) and caches it for 24 h;
-subsequent scans are instant. The listing carries each file's **size** at no extra cost: a OneDrive
+(this can take a few minutes on large drives; ~90–115 s for 67–82k files) and caches it.
+A scan **rebuilds the index itself when it is older than 1 h** (`ONEDRIVE_AUTO_REFRESH_HRS`), so
+files uploaded or restored meanwhile are not reported missing; the Scan dialog shows the index age
+and a *Rafraîchir l'index* checkbox to force or skip it. **Re-scan** from the sidebar reuses the
+options of the last scan of that folder (subfolders, OneDrive). The listing carries each file's **size** at no extra cost: a OneDrive
 file with the same name but another size (another photo, or an edited/re-encoded version) does not
 count as a backup — the photo stays `MAYBE` and can be uploaded. An optional **subfolder** field limits indexing to e.g. `Images` so a huge
 drive isn't walked in full.
@@ -287,7 +294,9 @@ Matching is **filename-based**, not hash-based — hashes change when metadata i
 
 **Copy-suffix stripping**: Files like `IMG_1234 - Copy.jpg`, `IMG_1234 - Copie.jpg`, `IMG_1234_copy.JPG`, and `Chloé (1).jpg` (macOS/Windows automatic copy numbering) are normalized to their base name before matching. Supports English ("copy"), French ("copie"), and numeric suffixes ` (1)`, ` (2)`, etc. This handles the case where Apple Photos merges duplicates and retains the original name without the number.
 
-**Fingerprint fallback**: for Apple Photos, the SHA-1 fingerprint stored in the Photos DB is checked as a secondary signal when the filename doesn't match (catches files that were renamed after import).
+**Fingerprint fallback**: for Apple Photos, the SHA-1 fingerprint stored in the Photos DB is checked as a secondary signal when the filename doesn't match (catches files that were renamed after import) — only when the original is on disk.
+
+**Renamed in Photos** (size + capture time): when no name matches, the scan looks the photo up by what Photos stores for every asset. Same byte size **and** same capture time (±2 s) → found under another name (`medium`, YES, e.g. a `WhatsApp Image …` copy of `IMG_0420.JPG`). Same capture second with another size (resized / re-encoded copy), or same size (≥ 50 kB) with no comparable date → a lead only (`low`, MAYBE). The record keeps the name it has in Photos (`apple_name`); the detail panel names it and shows its Photos preview when osxphotos can see the asset.
 
 **Visual duplicate detection**: Apple Photos uses perceptual AI to detect duplicate photos during import, even when filenames and file sizes differ (e.g., a JPEG re-export of a HEIC). When Photos silently skips an import (empty stdout, exit 0), the tool correctly treats this as `already_in_photos` — a successful match.
 
@@ -299,7 +308,7 @@ Matching is **filename-based**, not hash-based — hashes change when metadata i
 **`match_confidence`** indicates how the match was found:
 - `high` — name match confirmed by same file size or same capture time, or SHA-1 content match
 - `medium` — less certain: copy-suffix / cross-format match not confirmed, size differs with no comparable date, or your file is **larger** than the one in Photos (Photos may hold a reduced copy)
-- `low` — same name, but different size **and** capture time: probably another photo → `MAYBE`
+- `low` — same name, but different size **and** capture time: probably another photo → `MAYBE`; or a renamed lead (same capture second, or same size only) → `MAYBE`
 - `none` — no match found
 - `unknown` — Apple Photos index unavailable
 
@@ -316,7 +325,7 @@ Matching is **filename-based**, not hash-based — hashes change when metadata i
 | Copy-suffix stripping | Users make copies like "IMG_1234 - Copie.jpg" or "Chloé (1).jpg"; these are the same photo — handles Apple Photos duplicate merge |
 | Google Photos uses a local 24 h cache | The API has no filename search; listing everything once avoids thousands of paginated API calls |
 | OneDrive via `rclone` (not the Graph API) | Microsoft deprecated personal-account app registrations; rclone's built-in OAuth client needs no Azure setup |
-| OneDrive filename index cached 24 h | `rclone lsf -R --format ps` lists all names **and sizes** once (an O(1) lookup per photo) instead of one API call per file |
+| OneDrive filename index cached, rebuilt by a scan after 1 h | `rclone lsf -R --format ps` lists all names **and sizes** once (an O(1) lookup per photo) instead of one API call per file |
 | One verdict rule (`decide_status`) | Scan, CLI and the import/upload patches all derive YES/MAYBE/NO from the same function, so they cannot drift apart |
 | Deletion via `send2trash` | Never permanent; files land in macOS Trash and can be restored |
 | Server-side delete/move guard | `/api/delete` and `/api/move` refuse (403, nothing touched) any path that is not in the scan's records; `/api/delete` also refuses a non-YES photo unless `force: true`, which the UI sends only after the typed `DELETE` |

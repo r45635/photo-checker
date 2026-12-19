@@ -97,7 +97,7 @@ Graph API path was dropped in favour of the `rclone` CLI (built-in OAuth, no Azu
 - [ ] Google token auto-refresh validation
 - [x] Size + capture time corroborate a filename match; same name but different size **and** date → `low` / MAYBE (reduces false positives)
 - [x] OneDrive matches confirmed by byte size; same name, other size → MAYBE (uploadable), never YES on its own
-- [ ] EXIF date+size as a match signal for *renamed* files (reduce false negatives)
+- [x] EXIF date+size as a match signal for *renamed* files (reduce false negatives)
 - [ ] Hash-based fallback for Apple Photos (already have fingerprint index — wire into scan)
 
 ---
@@ -127,6 +127,12 @@ Graph API path was dropped in favour of the `rclone` CLI (built-in OAuth, no Azu
 - [x] In-app **Connect OneDrive** (rclone OAuth from the app — no Terminal, no Azure)
 - [ ] Signed and notarized macOS app (requires Apple Developer Program) — smoother first launch, no Gatekeeper workaround
 - [ ] Intel / universal2 build (current DMG is Apple Silicon only)
+- [x] Stable local code signing (`build.sh` uses the keychain's Apple Development identity) so FDA/Photos grants survive rebuilds; `./build.sh --install`
+- [x] Server-side delete/move guard (paths must belong to the scan; non-YES needs `force`)
+- [x] Renamed-file detection: size + capture time lookup across the whole Photos library
+- [x] Vanished-files alert between two scans of a folder
+- [x] OneDrive index auto-refresh after 1 h + age shown in the Scan dialog; Re-scan keeps the last options
+- [x] Next.js 16 / React 19 (clears all npm advisories)
 
 ### Scaling the photo grid further (optional, if needed)
 The grid currently stays smooth via `content-visibility` + `React.memo` with **no added
@@ -142,7 +148,8 @@ grid/headers/shift-select rework, so it's deferred until a real need appears.
 
 | Limitation | Impact | Resolution |
 |---|---|---|
-| Filename-only matching | Renamed files not detected | Phase 3: EXIF date+size fallback |
+| Renamed files without EXIF date and under 50 kB | Not detected (size alone is too common) | — |
+| osxphotos does not see every asset on macOS 27 | No Photos preview for some matches (verdict unaffected: read from Photos.sqlite) | Thumbnail from Photos.sqlite / derivatives directly |
 | Google cache is 24 h | Stale if you upload during the day | `--refresh-cache` flag exists; add UI button |
 | OneDrive uploads land in `PhotoChecker/`, not the indexed folder | A later scan indexing e.g. `Images` won't see them until re-indexed | Session record is patched immediately; future: union `path` + `upload_path` in the index |
 | Uploaded photos not auto-added to Apple Photos (and vice-versa) | Backup to one source doesn't fill the other | Use the per-source batch actions to complete both |

@@ -156,3 +156,88 @@ def test_status_from_record_after_upload():
     rec = {"apple_photos": "no", "match_confidence": "none", "google_photos": "skipped",
            "onedrive": "yes", "onedrive_match": "size"}
     assert status_from_record(rec)[0] == "YES"
+
+
+# ── renamed in Photos: found by size + capture time under another name ────────
+
+BIG = 60_000  # above _RENAMED_MIN_SIZE
+
+
+def _renamed(tmp_path, local_size, ctime, lib_entries, other_names=None):
+    """lib_entries: [(library_name, size, local_time)] — none share the local name."""
+    f = _file(tmp_path, "IMG-20190714-WA0003.jpg", local_size)
+    meta = {"name": {}, "stem": {}, "size": {}, "time": {}}
+    names = set(other_names or [])
+    for name, size, t in lib_entries:
+        key = name.lower()
+        names.add(key)
+        meta["name"].setdefault(key, []).append((size, t))
+        meta["stem"].setdefault(Path(key).stem, []).append((size, t))
+        if size:
+            meta["size"].setdefault(size, []).append((name, t))
+        if t:
+            meta["time"].setdefault(t, []).append((name, size))
+    out: dict = {}
+    res = _check_apple_detail(f.name, names, stem_idx={Path(n).stem for n in names},
+                              filepath=f, meta_idx=meta, capture_time=ctime, out=out)
+    return res, out
+
+
+def test_renamed_same_size_and_time_is_medium(tmp_path):
+    (found, conf, reason), out = _renamed(tmp_path, BIG, T, [("IMG_0420.JPG", BIG, "2019:07:14 10:20:31")])
+    assert (found, conf) == (True, "medium")
+    assert "Renamed" in reason and "IMG_0420.JPG" in reason
+    assert out["apple_name"] == "IMG_0420.JPG"
+
+
+def test_renamed_same_time_other_size_is_low(tmp_path):
+    (found, conf, reason), out = _renamed(tmp_path, BIG, T, [("IMG_0420.JPG", 3 * BIG, T)])
+    assert (found, conf) == (True, "low")
+    assert "same second" in reason
+    assert out["apple_name"] == "IMG_0420.JPG"
+
+
+def test_renamed_same_size_time_unknown_is_low(tmp_path):
+    (found, conf, reason), _ = _renamed(tmp_path, BIG, None, [("Export.png", BIG, None)])
+    assert (found, conf) == (True, "low")
+    assert "same size" in reason
+
+
+def test_renamed_same_size_but_other_time_is_no(tmp_path):
+    (found, conf, _), out = _renamed(tmp_path, BIG, T, [("IMG_0420.JPG", BIG, "2005:01:01 08:00:00")])
+    assert (found, conf) == (False, "none")
+    assert "apple_name" not in out
+
+
+def test_renamed_small_same_size_alone_is_ignored(tmp_path):
+    (found, conf, _), _ = _renamed(tmp_path, 500, None, [("icon.png", 500, None)])
+    assert (found, conf) == (False, "none")
+
+
+def test_renamed_medium_beats_name_homonym(tmp_path):
+    """A homonym that differs, plus the real photo renamed elsewhere: trust the latter."""
+    f = _file(tmp_path, "IMG_0001.JPG", BIG)
+    meta = {"name": {"img_0001.jpg": [(900, "2005:01:01 08:00:00")]},
+            "stem": {"img_0001": [(900, "2005:01:01 08:00:00")]},
+            "size": {BIG: [("DSC_9.JPG", T)], 900: [("IMG_0001.JPG", "2005:01:01 08:00:00")]},
+            "time": {T: [("DSC_9.JPG", BIG)]}}
+    out: dict = {}
+    found, conf, reason = _check_apple_detail(
+        f.name, {"img_0001.jpg", "dsc_9.jpg"}, stem_idx={"img_0001", "dsc_9"},
+        filepath=f, meta_idx=meta, capture_time=T, out=out)
+    assert (found, conf) == (True, "medium")
+    assert out["apple_name"] == "DSC_9.JPG"
+
+
+def test_renamed_lead_status_is_maybe_with_its_reason():
+    status, reason = decide_status(True, "low", None, None, False,
+                                   "A photo taken at the same second is in Photos as X.JPG, with another size")
+    assert status == "MAYBE"
+    assert "same second" in reason and "X.JPG" in reason
+
+
+def test_name_homonym_status_reason_unchanged():
+    status, reason = decide_status(True, "low", None, None, False,
+                                   "Same name in Photos, but different size and capture time")
+    assert status == "MAYBE"
+    assert "same name in apple photos" in reason.lower()

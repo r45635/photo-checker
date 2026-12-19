@@ -22,15 +22,25 @@ function cell(v: unknown): string {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 
-export function recordsToCsv(records: PhotoRecord[]): string {
-  const lines = [COLUMNS.map(([h]) => h).join(",")]
-  for (const r of records) lines.push(COLUMNS.map(([, get]) => cell(get(r))).join(","))
+export type CsvColumns<T> = [header: string, get: (r: T) => unknown][]
+
+export function rowsToCsv<T>(columns: CsvColumns<T>, rows: T[]): string {
+  const lines = [columns.map(([h]) => h).join(",")]
+  for (const r of rows) lines.push(columns.map(([, get]) => cell(get(r))).join(","))
   return lines.join("\r\n") + "\r\n"
+}
+
+export function recordsToCsv(records: PhotoRecord[]): string {
+  return rowsToCsv(COLUMNS, records)
 }
 
 /** Download as a file. UTF-8 BOM so Excel/Numbers keep accents (é, ü). */
 export function downloadCsv(records: PhotoRecord[], filename: string): void {
-  const blob = new Blob(["﻿" + recordsToCsv(records)], { type: "text/csv;charset=utf-8" })
+  downloadText(recordsToCsv(records), filename)
+}
+
+export function downloadText(csv: string, filename: string): void {
+  const blob = new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8" })
   const url = URL.createObjectURL(blob)
   const a = document.createElement("a")
   a.href = url

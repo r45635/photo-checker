@@ -12,6 +12,7 @@ import Toast from "@/components/Toast"
 import LogPanel from "@/components/LogPanel"
 import Lightbox from "@/components/Lightbox"
 import AdvancedFilterModal from "@/components/AdvancedFilterModal"
+import VanishedBanner from "@/components/VanishedBanner"
 import { listResults, getResults, deleteResult, thumbnailUrl, openInFinder, scanFolder } from "@/lib/api"
 import type { AdvancedFilters, FilterStatus, PhotoRecord, ResultFile, SortBy, SourceFilter } from "@/lib/types"
 import { DEFAULT_ADVANCED_FILTERS } from "@/lib/types"
@@ -484,7 +485,12 @@ export default function HomePage() {
     setRescanLoading(true)
     setError(null)
     try {
-      const result = await scanFolder(folder, true)
+      // Same options as the last scan of this folder. Old results (no stored
+      // options): recursive, and OneDrive if the loaded records used it.
+      const prev = results.find((r) => r.slug === slug)
+      const recursive = prev?.recursive ?? true
+      const onedrive = prev?.onedrive ?? (slug === selectedSlug && hasOnedrive)
+      const result = await scanFolder(folder, recursive, onedrive)
       const recs = await getResults(result.slug)
       const res = await listResults()
       setResults(res)
@@ -685,6 +691,27 @@ export default function HomePage() {
                   This may take a minute for large libraries
                 </span>
               </div>
+            </div>
+          )}
+
+          {/* Files gone since the previous scan, outside the app */}
+          {!loading && selectedSlug && (() => {
+            const current = results.find((r) => r.slug === selectedSlug)
+            return current ? (
+              <VanishedBanner
+                result={current}
+                onDismissed={() => { listResults().then(setResults).catch(() => {}) }}
+              />
+            ) : null
+          })()}
+
+          {/* Scanned folder now holds no photo at all */}
+          {!loading && selectedSlug && records.length === 0 && !error && (
+            <div className="flex flex-col items-center justify-center h-48 gap-3">
+              <span className="text-3xl" aria-hidden>🗂️</span>
+              <p style={{ color: "#4a6080" }} className="text-sm">
+                Ce dossier ne contient plus aucune photo.
+              </p>
             </div>
           )}
 

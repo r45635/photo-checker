@@ -1,4 +1,4 @@
-import type { ApplePhotoInfo, ExifInfo, PhotoRecord, ResultFile } from "./types"
+import type { ApplePhotoInfo, ExifInfo, PhotoRecord, ResultFile, VanishedRecord } from "./types"
 
 // Production bundle is served by the FastAPI backend itself, so API calls are
 // relative ("") and work on whatever host/port the backend picked. In `next dev`
@@ -27,6 +27,17 @@ export async function listResults(): Promise<ResultFile[]> {
 
 export async function deleteResult(slug: string): Promise<void> {
   const res = await fetch(`${BASE}/api/results/${encodeURIComponent(slug)}`, { method: "DELETE" })
+  await throwIfNotOk(res)
+}
+
+export async function getVanished(slug: string): Promise<{ since: string; records: VanishedRecord[] }> {
+  const res = await fetch(`${BASE}/api/results/${encodeURIComponent(slug)}/vanished`)
+  await throwIfNotOk(res)
+  return res.json()
+}
+
+export async function dismissVanished(slug: string): Promise<void> {
+  const res = await fetch(`${BASE}/api/results/${encodeURIComponent(slug)}/vanished/dismiss`, { method: "POST" })
   await throwIfNotOk(res)
 }
 
@@ -67,12 +78,14 @@ export async function scanFolder(
   folder: string,
   recursive: boolean,
   onedrive: boolean = false,
-  onProgress?: (current: number, total: number, file: string) => void
+  onProgress?: (current: number, total: number, file: string) => void,
+  // undefined/null = automatic (server refreshes the OneDrive index when stale)
+  refreshOnedrive: boolean | null = null
 ): Promise<{ slug: string; output: string }> {
   const res = await fetch(`${BASE}/api/scan`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ folder, recursive, onedrive }),
+    body: JSON.stringify({ folder, recursive, onedrive, refresh_onedrive: refreshOnedrive }),
   })
 
   if (!res.ok) {
@@ -211,6 +224,8 @@ export interface OnedriveStatus {
   remote: string | null
   path: string
   configured: boolean
+  index: { fetched_at: string; age_hours: number; count: number } | null
+  auto_refresh_hours: number
 }
 
 export async function getOnedriveStatus(): Promise<OnedriveStatus> {

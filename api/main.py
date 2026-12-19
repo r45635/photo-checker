@@ -121,12 +121,33 @@ def _load_scan_meta(slug: str) -> dict[str, Any]:
         return {}
 
 
-def _save_scan_meta(slug: str, scan_folder: str) -> None:
+def _save_scan_meta(slug: str, scan_folder: str, extra: dict[str, Any] | None = None) -> None:
     meta = {
         "scan_folder": scan_folder,
         "scan_date": datetime.datetime.now().isoformat(timespec="seconds"),
+        **(extra or {}),
     }
     _meta_file(slug).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+
+def _vanished_since(previous: list[dict[str, Any]], current: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Records of the previous scan whose file is gone: not in the new scan and no
+    longer on disk. Files trashed or moved through the app are already out of the
+    previous records, so what is left disappeared outside the app — the case to
+    flag when the photo was not backed up (NO / MAYBE)."""
+    seen = {r.get("path") for r in current}
+    gone = []
+    for r in previous:
+        p = r.get("path")
+        if not p or p in seen or os.path.exists(p):
+            continue
+        gone.append({k: r.get(k) for k in
+                     ("filename", "path", "size_kb", "safe_to_delete", "found_in", "datetime_original")})
+    return gone
+
+
+def _unbacked(records: list[dict[str, Any]]) -> int:
+    return sum(1 for r in records if r.get("safe_to_delete") in ("NO", "MAYBE"))
 
 
 def _slug_for_folder(folder: str) -> str | None:
@@ -238,6 +259,9 @@ class ScanBody(BaseModel):
     folder: str
     recursive: bool = False
     onedrive: bool = False
+    # None = automatic: rebuild the OneDrive index first if it is older than
+    # ONEDRIVE_AUTO_REFRESH_HRS. True/False force it on/off (scan dialog checkbox).
+    refresh_onedrive: bool | None = None
 
 
 class ImportBody(BaseModel):
@@ -309,12 +333,16 @@ def onedrive_status() -> dict:
     # Auto-select when exactly one remote exists and none is chosen yet.
     if not selected and len(remotes) == 1:
         selected = remotes[0]
+    ok = bool(selected and selected in remotes)
     return {
         "rclone_installed": installed,
         "remotes":          remotes,
         "remote":           selected if selected in remotes else None,
         "path":             od_cfg.get("path", ""),
-        "configured":       bool(selected and selected in remotes),
+        "configured":       ok,
+        # Cached index for this remote/folder: {fetched_at, age_hours, count} or None
+        "index":            pc.onedrive_cache_info(selected, od_cfg.get("path", "")) if ok else None,
+        "auto_refresh_hours": pc.ONEDRIVE_AUTO_REFRESH_HRS,
     }
 
 
@@ -550,6 +578,7 @@ def list_results() -> list[dict[str, Any]]:
         scan_date = ""
         total = yes = no = maybe = 0
         size_yes_mb = 0.0
+        meta: dict[str, Any] = {}
         try:
             meta = _load_scan_meta(stem)
             if meta.get("scan_folder"):
@@ -587,6 +616,12 @@ def list_results() -> list[dict[str, Any]]:
             "no": no,
             "maybe": maybe,
             "size_yes_mb": round(size_yes_mb, 1),
+            "recursive": meta.get("recursive"),
+            "onedrive": meta.get("onedrive"),
+            "onedrive_index_at": meta.get("onedrive_index_at"),
+            "vanished": len((meta.get("vanished") or {}).get("records", [])),
+            "vanished_unbacked": _unbacked((meta.get("vanished") or {}).get("records", [])),
+            "vanished_since": (meta.get("vanished") or {}).get("since", ""),
         })
     return items
 
@@ -613,6 +648,24 @@ def get_result(slug: str) -> list[dict[str, Any]]:
     """Return the records from a result JSON file with _subfolder computed."""
     records = _load_result_file(slug)
     return _compute_subfolders(records)
+
+
+@app.get("/api/results/{slug}/vanished")
+def get_vanished(slug: str) -> dict[str, Any]:
+    """Files of the previous scan that disappeared outside the app (see _vanished_since)."""
+    _load_result_file(slug)  # 404 if unknown
+    v = _load_scan_meta(slug).get("vanished") or {}
+    return {"since": v.get("since", ""), "records": v.get("records", [])}
+
+
+@app.post("/api/results/{slug}/vanished/dismiss")
+def dismiss_vanished(slug: str) -> dict[str, str]:
+    """The user has seen the vanished list: stop showing it (until the next scan)."""
+    _load_result_file(slug)
+    meta = _load_scan_meta(slug)
+    if meta.pop("vanished", None) is not None:
+        _meta_file(slug).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return {"status": "dismissed"}
 
 
 # ── GET /api/thumbnail ───────────────────────────────────────────────────────────
@@ -1235,7 +1288,8 @@ def get_apple_info(filename: str = Query(...), path: str | None = Query(None)) -
 
 # ── POST /api/scan ───────────────────────────────────────────────────────────────
 
-def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=None) -> tuple[str, list[dict]]:
+def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=None,
+             refresh_onedrive: bool | None = None, scan_info: dict | None = None) -> tuple[str, list[dict]]:
     """Run the Apple-Photos check (and optionally OneDrive) in-process."""
     # Import photo_checker from sibling directory (works in dev and when bundled)
     _pc_dir = str(_BUNDLE_DIR)
@@ -1276,10 +1330,17 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
 
         # Build the OneDrive filename index once (cached 24h). None = skipped.
         od_index = None
-        if onedrive:
+        if onedrive and od_remote:
+            pc = _pc()
+            refresh = (pc.onedrive_needs_refresh(od_remote, od_path)
+                       if refresh_onedrive is None else refresh_onedrive)
             if on_progress:
-                on_progress(0, len(photos), "Indexing OneDrive (first run can take minutes)…")
-            od_index = load_onedrive_filenames(remote=od_remote, path=od_path) if od_remote else None
+                on_progress(0, len(photos), "Refreshing the OneDrive index (1–2 min)…" if refresh
+                            else "Loading the OneDrive index…")
+            od_index = load_onedrive_filenames(remote=od_remote, path=od_path, force_refresh=refresh)
+            if scan_info is not None:
+                info = pc.onedrive_cache_info(od_remote, od_path)
+                scan_info["onedrive_index_at"] = info["fetched_at"] if info else None
         print()
 
         if on_progress:
@@ -1293,11 +1354,13 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
         results = []
         for i, photo in enumerate(photos, 1):
             capture_time = file_capture_time(photo) if photo.suffix.lower() in _IMAGE_EXTS_SET else None
+            apple_hit: dict = {}
             apple, apple_confidence, apple_reason = _check_apple_detail(
                 photo.name, apple_names,
                 stem_idx=apple_stems, size_idx=apple_sizes, filepath=photo,
-                meta_idx=apple_meta, capture_time=capture_time,
+                meta_idx=apple_meta, capture_time=capture_time, out=apple_hit,
             )
+            apple_name = apple_hit.get("apple_name")  # set when Photos holds it renamed
 
             od_result = _check_onedrive(photo.name, od_index) if od_active else None
             try:
@@ -1313,13 +1376,14 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
                 found_in.append("onedrive")
 
             has_error = (apple is None) or (od_active and od_result is None)
-            status, status_reason = decide_status(apple, apple_confidence, od_result, od_match, has_error)
+            status, status_reason = decide_status(apple, apple_confidence, od_result, od_match,
+                                                  has_error, apple_reason)
             safe = status == "YES"
             doubtful = status == "MAYBE"
 
             is_cloud_only = False
             if apple is True:
-                apple_photo_obj = _find_apple_photo(photo.name, backup_path=str(photo))
+                apple_photo_obj = _find_apple_photo(apple_name or photo.name, backup_path=str(photo))
                 if apple_photo_obj is not None:
                     is_cloud_only = bool(apple_photo_obj.iscloudasset) and not bool(
                         apple_photo_obj.path and Path(apple_photo_obj.path).exists()
@@ -1337,6 +1401,7 @@ def _do_scan(folder: Path, recursive: bool, onedrive: bool = False, on_progress=
                 "onedrive_match":    od_match,
                 "match_confidence":  apple_confidence,
                 "match_reason":      apple_reason,
+                "apple_name":        apple_name,
                 "is_cloud_only":     is_cloud_only,
                 "datetime_original": capture_time[:10].replace(":", "-") if capture_time else None,
                 "has_gps":           False,
@@ -1403,13 +1468,34 @@ async def scan(body: ScanBody) -> StreamingResponse:
             def _progress(current: int, total: int, filename: str) -> None:
                 q.put({"type": "progress", "current": current, "total": total, "file": filename})
 
-            log, results = _do_scan(folder, body.recursive, body.onedrive, on_progress=_progress)
-            if not results:
+            info: dict[str, Any] = {}
+            log, results = _do_scan(folder, body.recursive, body.onedrive, on_progress=_progress,
+                                    refresh_onedrive=body.refresh_onedrive, scan_info=info)
+            json_path = RESULTS_DIR / f"{slug}.json"
+            # An emptied folder that was scanned before is the worst case of files
+            # vanishing: record it (empty result + vanished list) instead of erroring.
+            if not results and not json_path.exists():
                 q.put({"type": "error", "detail": f"No photos found in {folder}"})
                 return
-            json_path = RESULTS_DIR / f"{slug}.json"
+            extra: dict[str, Any] = {"recursive": body.recursive, "onedrive": body.onedrive, **info}
+            if json_path.exists():
+                try:
+                    previous = json.loads(json_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    previous = []
+                prev_meta = _load_scan_meta(slug)
+                # An undismissed list carries over (still-missing entries only), so a
+                # second rescan does not silently erase the warning.
+                old_v = prev_meta.get("vanished") or {}
+                gone = _vanished_since(old_v.get("records", []) + previous, results)
+                gone = list({r["path"]: r for r in gone}.values())
+                if gone:
+                    extra["vanished"] = {"since": old_v.get("since") or prev_meta.get("scan_date", ""),
+                                         "records": gone}
+                    _log("WARN", f"{len(gone)} file(s) vanished since the last scan of {folder_str}, "
+                                 f"{_unbacked(gone)} of them not confirmed backed up")
             json_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
-            _save_scan_meta(slug, folder_str)
+            _save_scan_meta(slug, folder_str, extra)
             q.put({"type": "done", "slug": _slug_from_stem(slug), "output": log})
         except Exception as exc:
             _log("ERROR", f"scan failed: {exc}")
@@ -1511,6 +1597,7 @@ def patch_record(body: PatchBody) -> dict[str, str]:
             rec["apple_photos"] = "yes"
             rec["match_confidence"] = "high"
             rec["match_reason"] = "Explicitly imported to Apple Photos"
+            rec["apple_name"] = None  # now in Photos under its own name
             _recompute_status(rec)
             matched = True
             break
@@ -1549,6 +1636,7 @@ def patch_imported(body: _PatchImportedBody) -> dict[str, int]:
             rec["apple_photos"] = "yes"
             rec["match_confidence"] = "high"
             rec["match_reason"] = "Explicitly imported to Apple Photos"
+            rec["apple_name"] = None  # now in Photos under its own name
             _recompute_status(rec)
             patched += 1
     _save_result_file(body.slug, records)

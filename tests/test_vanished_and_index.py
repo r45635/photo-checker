@@ -1,0 +1,185 @@
+"""Vanished files between two scans of a folder, and OneDrive index freshness."""
+import json
+from datetime import datetime, timedelta
+from unittest.mock import MagicMock, patch
+
+import pytest
+import asyncio
+
+import api.main as main
+import photo_checker as real_pc
+
+
+# ── _vanished_since ───────────────────────────────────────────────────────────
+
+def test_vanished_since_keeps_only_files_gone_from_disk(tmp_path):
+    kept = tmp_path / "kept.jpg"
+    kept.write_bytes(b"x")
+    moved_in_scan = tmp_path / "rescanned.jpg"
+    moved_in_scan.write_bytes(b"x")
+    previous = [
+        {"filename": "kept.jpg", "path": str(kept), "safe_to_delete": "NO"},        # still on disk
+        {"filename": "gone.jpg", "path": str(tmp_path / "gone.jpg"), "safe_to_delete": "NO"},
+        {"filename": "yes.jpg", "path": str(tmp_path / "yes.jpg"), "safe_to_delete": "YES"},
+        {"filename": "rescanned.jpg", "path": str(moved_in_scan), "safe_to_delete": "MAYBE"},
+    ]
+    current = [{"path": str(moved_in_scan)}]
+    gone = main._vanished_since(previous, current)
+    assert [g["filename"] for g in gone] == ["gone.jpg", "yes.jpg"]
+    assert main._unbacked(gone) == 1
+
+
+# ── end to end through /api/scan ──────────────────────────────────────────────
+
+@pytest.fixture
+def app_env(tmp_path, monkeypatch):
+    """A results dir, a photo folder, and a fake _do_scan listing what is on disk."""
+    results = tmp_path / "results"
+    folder = tmp_path / "Famille"
+    folder.mkdir()
+    monkeypatch.setattr(main, "RESULTS_DIR", results)
+    monkeypatch.setattr(main, "library_access_problem", lambda: None)
+    monkeypatch.setattr(main, "_check_photos_permission", lambda: "ok")
+    status = {}
+
+    def fake_scan(folder_path, recursive, onedrive=False, on_progress=None,
+                  refresh_onedrive=None, scan_info=None):
+        recs = [{"filename": p.name, "path": str(p), "size_kb": 1,
+                 "safe_to_delete": status.get(p.name, "NO"), "found_in": "—"}
+                for p in sorted(folder_path.iterdir())]
+        return "log", recs
+
+    monkeypatch.setattr(main, "_do_scan", fake_scan)
+    return None, folder, status
+
+
+def _post_scan(**body) -> str:
+    async def run():
+        resp = await main.scan(main.ScanBody(**body))
+        return "".join([c if isinstance(c, str) else c.decode() async for c in resp.body_iterator])
+    return asyncio.run(run())
+
+
+def _scan(client, folder):
+    text = _post_scan(folder=str(folder))
+    assert '"type": "done"' in text
+    return [x for x in main.list_results() if x["folder"] == str(folder.resolve())][0]
+
+
+def test_rescan_flags_files_vanished_outside_the_app(app_env):
+    client, folder, status = app_env
+    for n in ("a.jpg", "b.jpg", "c.jpg"):
+        (folder / n).write_bytes(b"x")
+    status["c.jpg"] = "YES"
+    first = _scan(client, folder)
+    assert first["vanished"] == 0
+
+    (folder / "a.jpg").unlink()   # NO photo, gone outside the app
+    (folder / "c.jpg").unlink()   # YES photo, gone too
+    second = _scan(client, folder)
+    assert second["vanished"] == 2
+    assert second["vanished_unbacked"] == 1
+    assert second["vanished_since"]
+    v = main.get_vanished(second["slug"])
+    assert {r["filename"] for r in v["records"]} == {"a.jpg", "c.jpg"}
+
+
+def test_vanished_list_survives_a_second_rescan_until_dismissed(app_env):
+    client, folder, _ = app_env
+    for n in ("a.jpg", "b.jpg"):
+        (folder / n).write_bytes(b"x")
+    _scan(client, folder)
+    (folder / "a.jpg").unlink()
+    slug = _scan(client, folder)["slug"]
+    assert _scan(client, folder)["vanished"] == 1          # still shown
+    assert main.dismiss_vanished(slug) == {"status": "dismissed"}
+    assert _scan(client, folder)["vanished"] == 0          # dismissed, not re-raised
+    assert main.get_vanished(slug)["records"] == []
+
+
+def test_file_back_on_disk_is_no_longer_vanished(app_env):
+    client, folder, _ = app_env
+    (folder / "a.jpg").write_bytes(b"x")
+    _scan(client, folder)
+    (folder / "a.jpg").unlink()
+    assert _scan(client, folder)["vanished"] == 1
+    (folder / "a.jpg").write_bytes(b"x")                   # restored
+    assert _scan(client, folder)["vanished"] == 0
+
+
+def test_scan_meta_remembers_onedrive_and_recursive(app_env):
+    client, folder, _ = app_env
+    (folder / "a.jpg").write_bytes(b"x")
+    assert '"type": "done"' in _post_scan(folder=str(folder), recursive=True, onedrive=True)
+    item = main.list_results()[0]
+    assert item["onedrive"] is True and item["recursive"] is True
+
+
+# ── OneDrive index freshness ──────────────────────────────────────────────────
+
+def _write_cache(tmp_path, monkeypatch, age_hours, remote="onedrive", path="Images", version=None):
+    cache = tmp_path / "od.json"
+    cache.write_text(json.dumps({
+        "version": real_pc.ONEDRIVE_CACHE_VERSION if version is None else version,
+        "fetched_at": (datetime.now() - timedelta(hours=age_hours)).isoformat(),
+        "remote": remote, "path": path, "files": {"a.jpg": [1], "b.jpg": [2]},
+    }))
+    monkeypatch.setattr(real_pc, "ONEDRIVE_CACHE_FILE", cache)
+
+
+def test_cache_info_reports_age_and_count(tmp_path, monkeypatch):
+    _write_cache(tmp_path, monkeypatch, age_hours=7)
+    info = real_pc.onedrive_cache_info("onedrive", "Images")
+    assert info["count"] == 2
+    assert 6.9 < info["age_hours"] < 7.1
+
+
+@pytest.mark.parametrize("kw", [{"remote": "other"}, {"path": "Docs"}, {"version": 1}])
+def test_cache_info_none_for_another_index(tmp_path, monkeypatch, kw):
+    _write_cache(tmp_path, monkeypatch, age_hours=0, **kw)
+    assert real_pc.onedrive_cache_info("onedrive", "Images") is None
+
+
+def test_cache_info_none_without_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(real_pc, "ONEDRIVE_CACHE_FILE", tmp_path / "missing.json")
+    assert real_pc.onedrive_cache_info("onedrive", "Images") is None
+    assert real_pc.onedrive_needs_refresh("onedrive", "Images") is True
+
+
+@pytest.mark.parametrize("age,needs", [(0.2, False), (real_pc.ONEDRIVE_AUTO_REFRESH_HRS + 0.1, True), (7, True)])
+def test_needs_refresh_by_age(tmp_path, monkeypatch, age, needs):
+    _write_cache(tmp_path, monkeypatch, age_hours=age)
+    assert real_pc.onedrive_needs_refresh("onedrive", "Images") is needs
+
+
+@pytest.mark.parametrize("requested,stale,expected", [
+    (None, True, True),     # automatic, stale → refresh
+    (None, False, False),   # automatic, fresh → reuse
+    (False, True, False),   # user unticked
+    (True, False, True),    # user forced
+])
+def test_do_scan_refresh_decision(tmp_path, monkeypatch, requested, stale, expected):
+    img = tmp_path / "a.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xd9")
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"onedrive": {"remote": "onedrive", "path": "Images"}}))
+    monkeypatch.setattr(main, "_CONFIG_FILE", cfg)
+    pc = MagicMock()
+    pc.scan_folder.return_value = [img]
+    pc.load_apple_photos_filenames.return_value = None
+    pc._check_apple_detail.return_value = (False, "none", "not found")
+    pc.load_onedrive_filenames.return_value = {}
+    pc.check_onedrive.side_effect = lambda name, idx: name.lower() in idx
+    pc.status_label.side_effect = real_pc.status_label
+    pc.onedrive_match.side_effect = real_pc.onedrive_match
+    pc.decide_status.side_effect = real_pc.decide_status
+    pc.file_capture_time.return_value = None
+    pc.onedrive_needs_refresh.return_value = stale
+    pc.onedrive_cache_info.return_value = {"fetched_at": "2026-12-19T06:00:00", "age_hours": 0, "count": 0}
+    info: dict = {}
+    with (patch.dict("sys.modules", {"photo_checker": pc}),
+          patch.object(main, "_find_apple_photo", return_value=None)):
+        main._do_scan(tmp_path, recursive=False, onedrive=True,
+                      refresh_onedrive=requested, scan_info=info)
+    assert pc.load_onedrive_filenames.call_args.kwargs["force_refresh"] is expected
+    assert info["onedrive_index_at"] == "2026-12-19T06:00:00"

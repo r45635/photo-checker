@@ -14,6 +14,7 @@ export interface PhotoRecord {
   match_reason?: string
   onedrive_match?: "size" | "name" | "unknown" | null  // how a OneDrive name hit was confirmed
   status_reason?: string    // why YES / MAYBE / NO (server-side rule)
+  apple_name?: string | null  // name it has in Photos when found renamed (size + capture time)
   is_cloud_only?: boolean
   datetime_original?: string | null
   has_gps?: boolean
@@ -31,6 +32,21 @@ export interface ResultFile {
   no: number
   maybe: number
   size_yes_mb: number
+  recursive?: boolean | null       // options of the last scan (null for old results)
+  onedrive?: boolean | null
+  onedrive_index_at?: string | null
+  vanished?: number                // files of the previous scan gone outside the app
+  vanished_unbacked?: number       // … of which NO / MAYBE (not confirmed backed up)
+  vanished_since?: string          // ISO date of the scan they were last seen in
+}
+
+export interface VanishedRecord {
+  filename: string
+  path: string
+  size_kb: number
+  safe_to_delete: "YES" | "NO" | "MAYBE"
+  found_in: string
+  datetime_original?: string | null
 }
 
 export interface ApplePhotoInfo {

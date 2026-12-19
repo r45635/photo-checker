@@ -35,6 +35,8 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
   const [odPath, setOdPath] = useState("")
   const [odConnecting, setOdConnecting] = useState(false)
   const [odConnectError, setOdConnectError] = useState("")
+  // Rebuild the OneDrive index before scanning; preset from its age (see status)
+  const [odRefresh, setOdRefresh] = useState(true)
 
   const outputRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -65,7 +67,11 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
       setOdExpanded(false)
       setTimeout(() => inputRef.current?.focus(), 150)
       getOnedriveStatus()
-        .then((s) => { setOdStatus(s); setOdPath(s.path ?? "") })
+        .then((s) => {
+          setOdStatus(s)
+          setOdPath(s.path ?? "")
+          setOdRefresh(!s.index || s.index.age_hours >= s.auto_refresh_hours)
+        })
         .catch(() => setOdStatus(null))
     }
   }, [open])
@@ -92,6 +98,7 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
       await saveOnedriveConfig(remote, path)
       const status = await getOnedriveStatus()
       setOdStatus(status)
+      setOdRefresh(!status.index || status.index.age_hours >= status.auto_refresh_hours)
     } catch { /* ignore — status refresh will reflect reality */ }
   }
 
@@ -136,7 +143,8 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
         folderPath.trim(),
         recursive,
         odEnabled && odStatus?.configured === true,
-        (current, total, file) => setProgress({ current, total, file })
+        (current, total, file) => setProgress({ current, total, file }),
+        odRefresh
       )
       setOutput(result.output ?? "")
       setSlug(result.slug)
@@ -459,9 +467,29 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
                   </div>
 
                   {odEnabled && odStatus.configured && (
-                    <p style={{ margin: 0, fontSize: "0.75rem", color: "#f59e0b", lineHeight: 1.5 }}>
-                      ⚠ First scan indexes {odPath ? `"${odPath}"` : "your whole OneDrive"} (can take minutes for large drives). Cached 24h afterwards.
-                    </p>
+                    <div style={{ fontSize: "0.75rem", lineHeight: 1.5 }}>
+                      <p style={{ margin: "0 0 6px 0", color: odStatus.index ? "#94a3b8" : "#f59e0b" }}>
+                        {odStatus.index
+                          ? <>Index OneDrive : {odStatus.index.count.toLocaleString()} fichiers, mis à jour {formatAge(odStatus.index.age_hours)}.</>
+                          : <>⚠ Pas encore d&apos;index pour {odPath ? `"${odPath}"` : "tout OneDrive"} : le premier scan l&apos;établit (quelques minutes pour un gros dossier).</>}
+                      </p>
+                      {odStatus.index && (
+                        <label style={{ display: "flex", alignItems: "center", gap: "6px", color: "#cbd5e1", cursor: scanning ? "default" : "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={odRefresh}
+                            disabled={scanning}
+                            onChange={(e) => setOdRefresh(e.target.checked)}
+                          />
+                          Rafraîchir l&apos;index avant le scan (1–2 min)
+                          {odStatus.index.age_hours >= odStatus.auto_refresh_hours && (
+                            <span style={{ color: "#f59e0b" }}>
+                              · conseillé : des fichiers ont pu être ajoutés depuis
+                            </span>
+                          )}
+                        </label>
+                      )}
+                    </div>
                   )}
                 </>
               )}
@@ -623,4 +651,12 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
       `}</style>
     </div>
   )
+}
+
+// "à l'instant" / "il y a 25 min" / "il y a 7 h" / "il y a 2 j"
+function formatAge(hours: number): string {
+  if (hours < 1 / 60) return "à l'instant"
+  if (hours < 1) return `il y a ${Math.round(hours * 60)} min`
+  if (hours < 48) return `il y a ${Math.round(hours)} h`
+  return `il y a ${Math.round(hours / 24)} j`
 }

@@ -233,8 +233,11 @@ def load_apple_photos_filenames() -> tuple[set, dict, set, dict] | None:
     size_index: {file_size_bytes: [(uuid, extension), ...]} for SHA1 fallback
     stem_set  : lowercased NFC stems (no extension) for cross-format matching
                 e.g. IMG_1495 matches IMG_1495.HEIC when backup is IMG_1495.JPG
-    meta_index: {"name": {name: [(size, local_time)]}, "stem": {stem: [...]}}
-                to corroborate a name match by size / capture time
+    meta_index: {"name": {name: [(size, local_time)]}, "stem": {stem: [...]},
+                 "size": {size: [(original_name, local_time)]},
+                 "time": {local_time: [(original_name, size)]}}
+                to corroborate a name match by size / capture time, and to find
+                a photo that Photos holds under another name (renamed)
 
     Reads Photos.sqlite directly (WAL included) — osxphotos misses recent
     imports because Photos.app keeps WAL changes in memory."""
@@ -263,15 +266,22 @@ def load_apple_photos_filenames() -> tuple[set, dict, set, dict] | None:
         names: set = set()
         stems: set = set()
         size_index: dict = {}
-        meta: dict = {"name": {}, "stem": {}}
+        meta: dict = {"name": {}, "stem": {}, "size": {}, "time": {}}
         for orig_fn, size, uuid, zfilename, exif_ts, created, tz in cur.fetchall():
             nfc_fn = _nfc(orig_fn).lower()
             stem = Path(nfc_fn).stem
             names.add(nfc_fn)
             stems.add(stem)
-            entry = (int(size) if size else None, _apple_local_time(exif_ts, created, tz))
+            isize = int(size) if size else None
+            ltime = _apple_local_time(exif_ts, created, tz)
+            entry = (isize, ltime)
             meta["name"].setdefault(nfc_fn, []).append(entry)
             meta["stem"].setdefault(stem, []).append(entry)
+            # Reverse indexes to find a photo Photos holds under ANOTHER name
+            if isize:
+                meta["size"].setdefault(isize, []).append((_nfc(orig_fn), ltime))
+            if ltime:
+                meta["time"].setdefault(ltime, []).append((_nfc(orig_fn), isize))
             if size and uuid and zfilename:
                 ext = Path(zfilename).suffix  # e.g. ".jpeg"
                 size_index.setdefault(int(size), []).append((uuid, ext))
@@ -283,6 +293,46 @@ def load_apple_photos_filenames() -> tuple[set, dict, set, dict] | None:
         return None
 
 
+# Below this size, two unrelated files sharing a byte count is too common to
+# mean anything (icons, tiny PNGs); above it, an exact size match is a lead.
+_RENAMED_MIN_SIZE = 50_000
+
+
+def _near_times(t: str) -> list[str]:
+    """t and the timestamps ±1 s, ±2 s around it (same tolerance as _same_capture)."""
+    base = datetime.strptime(t, _EXIF_FMT)
+    return [(base + timedelta(seconds=d)).strftime(_EXIF_FMT) for d in (0, -1, 1, -2, 2)]
+
+
+def _renamed_match(size: int | None, ctime: str | None,
+                   meta_idx: dict) -> tuple[str, str, str] | None:
+    """Look for this photo in Photos under ANOTHER name (WhatsApp, exports, renames).
+
+    Returns (confidence, reason, library_name) or None:
+      medium — same byte size AND same capture time (±2 s): the same file renamed
+      low    — same byte size, capture time not comparable on one side
+      low    — same capture time, other size (resized / re-encoded copy?)
+    A low hit makes the photo MAYBE, never YES."""
+    by_size, by_time = meta_idx.get("size"), meta_idx.get("time")
+    if by_size is None or by_time is None:
+        return None
+    same_size = by_size.get(size, []) if size else []
+    near = _near_times(ctime) if ctime else []
+    for name, t in same_size:
+        if t and t in near:
+            return "medium", f"Renamed in Photos: same size and capture time as {name}", name
+    if size and size >= _RENAMED_MIN_SIZE:
+        for name, t in same_size:
+            if not (ctime and t):
+                return ("low", f"A file of exactly the same size is in Photos as {name} "
+                        "(renamed copy?)", name)
+    for k in near:
+        for name, _s in by_time.get(k, []):
+            return ("low", f"A photo taken at the same second is in Photos as {name}, "
+                    "with another size (resized or re-encoded copy?)", name)
+    return None
+
+
 def _check_apple_detail(
     filename: str,
     name_idx: set | None,
@@ -291,6 +341,7 @@ def _check_apple_detail(
     filepath: Path | None = None,
     meta_idx: dict | None = None,
     capture_time: str | None = None,
+    out: dict | None = None,
 ) -> tuple[bool | None, str, str]:
     """Like check_apple() but also returns (confidence, human-readable reason).
 
@@ -300,6 +351,9 @@ def _check_apple_detail(
             both producing IMG_0001.JPG). The scan reports it as MAYBE.
     With meta_idx (from load_apple_photos_filenames) a name match is
     corroborated by file size / capture time; without it, name-only (legacy).
+    With meta_idx, a photo found under no matching name is also looked up by
+    size + capture time (renamed in Photos); `out["apple_name"]` then receives
+    the name it has in Photos.
     """
     if name_idx is None:
         return None, "unknown", "Apple Photos index unavailable"
@@ -374,8 +428,17 @@ def _check_apple_detail(
                             return True, "high", "File content match (SHA-1)"
         except Exception:
             pass
+    renamed = _renamed_match(size, capture_time, meta_idx) if meta_idx is not None else None
+    if renamed and renamed[0] == "medium":
+        if out is not None:
+            out["apple_name"] = renamed[2]
+        return True, "medium", renamed[1]
     if low_reason:
         return True, "low", low_reason
+    if renamed:
+        if out is not None:
+            out["apple_name"] = renamed[2]
+        return True, "low", renamed[1]
     return False, "none", "No match found"
 
 
@@ -574,6 +637,40 @@ def _fetch_onedrive_filenames(remote: str, path: str = '', on_progress=None) -> 
     return files
 
 
+# A scan refreshes the OneDrive index on its own once it is older than this:
+# files uploaded or restored meanwhile (by hand, by rclone, by another tool)
+# would otherwise be reported as missing from OneDrive for up to 24 h.
+ONEDRIVE_AUTO_REFRESH_HRS = 1
+
+
+def onedrive_cache_info(remote: str, path: str = '') -> dict | None:
+    """{'fetched_at': iso, 'age_hours': float, 'count': int} of the cached index for
+    this remote/path, or None if there is no usable cache (missing, old format,
+    other remote or folder). Never calls rclone."""
+    try:
+        cached = json.loads(ONEDRIVE_CACHE_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    if (cached.get('version') != ONEDRIVE_CACHE_VERSION
+            or cached.get('remote') != remote or cached.get('path', '') != path):
+        return None
+    try:
+        fetched = datetime.fromisoformat(cached['fetched_at'])
+    except (KeyError, ValueError):
+        return None
+    return {
+        'fetched_at': cached['fetched_at'],
+        'age_hours':  round((datetime.now() - fetched).total_seconds() / 3600, 2),
+        'count':      len(cached.get('files', {})),
+    }
+
+
+def onedrive_needs_refresh(remote: str, path: str = '') -> bool:
+    """True when a scan should rebuild the index first (none, or too old)."""
+    info = onedrive_cache_info(remote, path)
+    return info is None or info['age_hours'] >= ONEDRIVE_AUTO_REFRESH_HRS
+
+
 def load_onedrive_filenames(remote: str = ONEDRIVE_REMOTE,
                             path: str = '',
                             force_refresh: bool = False,
@@ -650,7 +747,7 @@ def onedrive_match(filename: str, size: int | None, index) -> str | None:
 
 def decide_status(apple: bool | None, apple_conf: str | None,
                   onedrive: bool | None, od_match: str | None,
-                  has_error: bool) -> tuple[str, str]:
+                  has_error: bool, apple_reason: str | None = None) -> tuple[str, str]:
     """(safe_to_delete, status_reason) from per-source results.
 
     YES only if a source CONFIRMS the photo — Apple: name match with high/medium
@@ -674,7 +771,10 @@ def decide_status(apple: bool | None, apple_conf: str | None,
     if has_error:
         reasons.append("a check errored")
     if apple is True and not apple_strong:
-        reasons.append("same name in Apple Photos but different size and capture time")
+        if apple_reason and not apple_reason.startswith("Same name"):
+            reasons.append(apple_reason[0].lower() + apple_reason[1:])  # e.g. renamed lead
+        else:
+            reasons.append("same name in Apple Photos but different size and capture time")
     if onedrive is True and not od_strong:
         reasons.append("same name in OneDrive but a different size (another photo or version)"
                        if od_match == "name" else "same name in OneDrive, size not comparable")
@@ -688,7 +788,8 @@ def status_from_record(rec: dict) -> tuple[str, str]:
         return True if v == "yes" else (False if v == "no" else None)
     has_error = any(rec.get(f) == "error" for f in ("apple_photos", "google_photos", "onedrive"))
     return decide_status(b(rec.get("apple_photos")), rec.get("match_confidence"),
-                         b(rec.get("onedrive")), rec.get("onedrive_match"), has_error)
+                         b(rec.get("onedrive")), rec.get("onedrive_match"), has_error,
+                         rec.get("match_reason"))
 
 
 def onedrive_dir_names(remote: str, path: str) -> set:
@@ -796,9 +897,9 @@ def main():
     # ── Process each photo ────────────────────────────────────────────────────
     results = []
     for i, photo in enumerate(photos, 1):
-        apple, apple_conf = None, "unknown"
+        apple, apple_conf, apple_why = None, "unknown", None
         if not args.skip_apple:
-            apple, apple_conf, _ = _check_apple_detail(
+            apple, apple_conf, apple_why = _check_apple_detail(
                 photo.name, apple_names, stem_idx=apple_stems, size_idx=apple_sizes,
                 filepath=photo, meta_idx=apple_meta)
         google   = check_google(photo.name, google_idx) if not args.skip_google else None
@@ -814,7 +915,7 @@ def main():
         od_how = None
         if onedrive is True:
             od_how = onedrive_match(photo.name, photo.stat().st_size, onedrive_idx)
-        status, reason = decide_status(apple, apple_conf, onedrive, od_how, has_error)
+        status, reason = decide_status(apple, apple_conf, onedrive, od_how, has_error, apple_why)
         if status == 'NO' and google is True:  # Google is name-only: never a YES on its own
             status, reason = 'MAYBE', 'Same name in Google Photos only — verify before deleting'
         safe = status == 'YES'

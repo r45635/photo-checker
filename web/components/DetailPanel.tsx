@@ -113,7 +113,7 @@ export default function DetailPanel({ record, slug, onClose, onImported, onUploa
 
     if (record.apple_photos === "yes") {
       setAppleLoading(true)
-      getAppleInfo(record.filename, record.path)
+      getAppleInfo(record.apple_name ?? record.filename, record.path)
         .then((info) => {
           setAppleInfo(info)
         })
@@ -398,17 +398,32 @@ export default function DetailPanel({ record, slug, onClose, onImported, onUploa
                       Relancez un scan pour mettre à jour.
                     </p>
                   )}
-                  {record.match_confidence === "medium" && (
+                  {record.match_confidence === "medium" && record.apple_name && (
+                    <p className="text-xs text-amber-400/80 mt-1">
+                      Renommée dans Photos : même taille et même date de prise de vue que{" "}
+                      <b>{record.apple_name}</b>. Vérifiez l&apos;aperçu avant de supprimer.
+                    </p>
+                  )}
+                  {record.match_confidence === "medium" && !record.apple_name && (
                     <p className="text-xs text-amber-400/70 mt-1">
                       Correspondance moins sûre : {record.match_reason?.toLowerCase()}.
                       Vérifiez avant de supprimer.
                     </p>
                   )}
-                  {record.match_confidence === "low" && (
+                  {record.match_confidence === "low" && !record.apple_name && (
                     <p className="text-xs text-rose-400 mt-1">
                       Même nom dans Photos, mais taille et date de prise de vue différentes :
                       probablement une autre photo. Comparez avec l&apos;aperçu Photos ci-dessous —
                       si elles diffèrent, importez celle-ci au lieu de la supprimer.
+                    </p>
+                  )}
+                  {record.match_confidence === "low" && record.apple_name && (
+                    <p className="text-xs text-amber-400 mt-1">
+                      Piste : cette photo est peut-être dans Photos sous le nom{" "}
+                      <b>{record.apple_name}</b> ({record.match_reason?.includes("same second")
+                        ? "prise à la même seconde, mais taille différente : copie réduite ?"
+                        : "exactement la même taille, date non comparable"}).
+                      Comparez avec l&apos;aperçu ci-dessous avant de supprimer.
                     </p>
                   )}
                   {!appleLoading && !appleError && appleInfo !== null && (
@@ -423,7 +438,7 @@ export default function DetailPanel({ record, slug, onClose, onImported, onUploa
                             </div>
                           ) : (
                             <img
-                              src={appleThumbnailUrl(record.filename, record.path)}
+                              src={appleThumbnailUrl(record.apple_name ?? record.filename, record.path)}
                               alt={`Apple Photos: ${record.filename}`}
                               className="w-full h-full object-contain"
                               onError={() => setAppleThumbError(true)}
