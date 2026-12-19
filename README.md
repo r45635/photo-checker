@@ -309,6 +309,7 @@ Matching is **filename-based**, not hash-based — hashes change when metadata i
 | OneDrive filename index cached 24 h | `rclone lsf -R --format ps` lists all names **and sizes** once (an O(1) lookup per photo) instead of one API call per file |
 | One verdict rule (`decide_status`) | Scan, CLI and the import/upload patches all derive YES/MAYBE/NO from the same function, so they cannot drift apart |
 | Deletion via `send2trash` | Never permanent; files land in macOS Trash and can be restored |
+| Server-side delete/move guard | `/api/delete` and `/api/move` refuse (403, nothing touched) any path that is not in the scan's records; `/api/delete` also refuses a non-YES photo unless `force: true`, which the UI sends only after the typed `DELETE` |
 | `skip check duplicates true` in AppleScript import | Prevents Photos from showing a blocking dialog that would time out the API |
 | Silent import (empty stdout) = success | Photos silently skips visual duplicates (exit 0, no output) — correctly treated as already imported |
 | Results stored as local JSON + companion meta | No database dependency; companion `{slug}-meta.json` stores actual scanned folder path to prevent duplicate entries |

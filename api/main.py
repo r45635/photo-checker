@@ -252,6 +252,7 @@ class PatchBody(BaseModel):
 class DeleteBody(BaseModel):
     paths: list[str]
     slug: str
+    force: bool = False  # required for any record that is not YES (UI: typed DELETE)
 
 
 class MoveBody(BaseModel):
@@ -1554,6 +1555,26 @@ def patch_imported(body: _PatchImportedBody) -> dict[str, int]:
     return {"patched": patched}
 
 
+def _guard_paths(records: list[dict[str, Any]], paths: list[str], *, require_yes: bool) -> None:
+    """Refuse the whole request (403, nothing touched) unless every path belongs to
+    this scan's records and, when require_yes, every record is safe_to_delete=YES.
+
+    The server is the last line of defence: any local process can POST here, so it
+    must not trash a file the scan never saw, nor a NO/MAYBE photo without the
+    explicit force the UI sends only after the user typed DELETE."""
+    by_path = {r.get("path"): r for r in records}
+    outside = [p for p in paths if p not in by_path]
+    if outside:
+        raise HTTPException(status_code=403,
+                            detail=f"Not part of this scan, refused: {', '.join(outside)}")
+    if require_yes:
+        unsafe = [p for p in paths if by_path[p].get("safe_to_delete") != "YES"]
+        if unsafe:
+            raise HTTPException(status_code=403, detail=(
+                "Not confirmed as backed up (not YES), refused without force: "
+                + ", ".join(unsafe)))
+
+
 # ── POST /api/delete ─────────────────────────────────────────────────────────────
 
 @app.post("/api/delete")
@@ -1566,7 +1587,7 @@ def delete_files(body: DeleteBody) -> dict[str, Any]:
         use_trash = False
 
     records = _load_result_file(body.slug)
-    paths_set = set(body.paths)
+    _guard_paths(records, body.paths, require_yes=not body.force)
     deleted: list[str] = []
     errors: list[dict[str, str]] = []
 
@@ -1601,10 +1622,11 @@ def delete_files(body: DeleteBody) -> dict[str, Any]:
 @app.post("/api/move")
 def move_files(body: MoveBody) -> dict[str, Any]:
     """Move each path to dest folder and remove records from the JSON."""
+    records = _load_result_file(body.slug)
+    _guard_paths(records, body.paths, require_yes=False)
     dest = Path(body.dest).expanduser()
     dest.mkdir(parents=True, exist_ok=True)
 
-    records = _load_result_file(body.slug)
     moved: list[str] = []
     errors: list[dict[str, str]] = []
 

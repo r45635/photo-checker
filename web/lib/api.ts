@@ -139,14 +139,17 @@ export async function patchImportedBatch(slug: string, paths: string[]): Promise
   await throwIfNotOk(res)
 }
 
+// force: required by the server for any photo that is not YES; send it only
+// after the user has explicitly confirmed (typed DELETE).
 export async function deletePhotos(
   paths: string[],
-  slug: string
+  slug: string,
+  force = false
 ): Promise<{ deleted: number; errors: any[] }> {
   const res = await fetch(`${BASE}/api/delete`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ paths, slug }),
+    body: JSON.stringify({ paths, slug, force }),
   })
   await throwIfNotOk(res)
   return res.json()

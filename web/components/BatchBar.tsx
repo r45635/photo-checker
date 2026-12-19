@@ -109,7 +109,7 @@ export default function BatchBar({
         if (isMove) {
           await movePhotos([paths[i]], destFolder.trim(), slug)
         } else {
-          await deletePhotos([paths[i]], slug)
+          await deletePhotos([paths[i]], slug, true)
         }
       }
       closeConfirm()
