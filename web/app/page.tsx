@@ -53,7 +53,13 @@ export default function HomePage() {
     listResults()
       .then((res) => {
         setResults(res)
-        if (res.length === 1) {
+        // ?result=<slug>: opened from the end-of-scan notification
+        const wanted = new URLSearchParams(window.location.search).get("result")
+        if (wanted && res.some((r) => r.slug === wanted)) {
+          setSelectedSlug(wanted)
+          setFilterStatus("ALL")
+          window.history.replaceState(null, "", window.location.pathname)
+        } else if (res.length === 1) {
           setSelectedSlug(res[0].slug)
         }
       })

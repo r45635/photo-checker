@@ -39,6 +39,10 @@ A macOS tool that scans a local folder of photos and checks — by filename — 
   were not confirmed backed up (`NO`/`MAYBE`). The list survives later re-scans until you click **Vu**,
   and exports as CSV. A folder emptied since its last scan still produces a (empty) result with that list.
   The results list shows a ⚠ badge on every result that has such files.
+- **End-of-scan notification** (bundled app): a scan longer than 15 s ends with a macOS notification
+  (counts YES / MAYBE / NO, vanished files); clicking it opens that result. macOS asks for permission at
+  the first scan. If it was refused, the Scan dialog says so and how to turn it back on (System Settings
+  → Notifications → Photo Checker); the server log says when a notification could not be shown.
 
 ---
 

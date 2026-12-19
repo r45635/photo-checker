@@ -150,6 +150,62 @@ def _unbacked(records: list[dict[str, Any]]) -> int:
     return sum(1 for r in records if r.get("safe_to_delete") in ("NO", "MAYBE"))
 
 
+# ── End-of-scan notification (bundled app only: mac_app installs the notifier) ──
+
+NOTIFY_MIN_SECONDS = 15  # shorter scans: the user is still looking at the progress
+_notifier = None
+
+
+def _set_notifier(notifier) -> None:
+    global _notifier
+    _notifier = notifier
+
+
+def scan_notification(name: str, results: list[dict[str, Any]], vanished: list[dict[str, Any]],
+                      seconds: float, error: str | None = None) -> tuple[str, str] | None:
+    """(title, body) for the end of a scan, or None when not worth a notification."""
+    if seconds < NOTIFY_MIN_SECONDS:
+        return None
+    if error:
+        return f"Scan échoué : {name}", error[:200]
+    yes = sum(1 for r in results if r.get("safe_to_delete") == "YES")
+    maybe = sum(1 for r in results if r.get("safe_to_delete") == "MAYBE")
+    no = len(results) - yes - maybe
+    body = f"{yes} YES · {maybe} MAYBE · {no} NO"
+    if vanished:
+        n, unb = len(vanished), _unbacked(vanished)
+        body += f"\n⚠ {n} fichier{'s' if n > 1 else ''} disparu{'s' if n > 1 else ''}"
+        if unb:
+            body += f", dont {unb} sauvegardé{'s' if unb > 1 else ''} nulle part"
+    return f"Scan terminé : {name}", body
+
+
+@app.get("/api/notifications")
+def notifications_state() -> dict[str, str]:
+    """End-of-scan notifications: 'allowed' | 'denied' | 'not_determined' | 'unknown',
+    or 'unavailable' outside the bundled app."""
+    if _notifier is None:
+        return {"state": "unavailable"}
+    try:
+        _notifier.refresh()
+        return {"state": _notifier.state()}
+    except Exception as exc:
+        _log("WARN", f"notification state unavailable: {exc!r}")
+        return {"state": "unknown"}
+
+
+def _notify_scan(slug: str | None, *args, **kwargs) -> None:
+    """Best effort: a notification failure never fails the scan."""
+    if _notifier is None:
+        return
+    try:
+        msg = scan_notification(*args, **kwargs)
+        if msg:
+            _notifier.notify(msg[0], msg[1], slug)
+    except Exception as exc:
+        _log("WARN", f"scan notification failed: {exc!r}")
+
+
 def _slug_for_folder(folder: str) -> str | None:
     """Return the slug of any existing result that was scanned from `folder`, or None."""
     for p in RESULTS_DIR.glob("*-meta.json"):
@@ -1583,8 +1639,15 @@ async def scan(body: ScanBody) -> StreamingResponse:
     existing_slug = _slug_for_folder(folder_str)
     slug = existing_slug if existing_slug else folder.name
     q: _queue.Queue = _queue.Queue()
+    if _notifier is not None:
+        try:
+            _notifier.prepare()  # first scan: ask now, answered before the scan ends
+        except Exception as exc:
+            _log("WARN", f"notification permission request failed: {exc!r}")
 
     def _run() -> None:
+        import time as _time
+        t0 = _time.monotonic()
         try:
             def _progress(current: int, total: int, filename: str) -> None:
                 q.put({"type": "progress", "current": current, "total": total, "file": filename})
@@ -1618,9 +1681,12 @@ async def scan(body: ScanBody) -> StreamingResponse:
             json_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
             _save_scan_meta(slug, folder_str, extra)
             q.put({"type": "done", "slug": _slug_from_stem(slug), "output": log})
+            _notify_scan(_slug_from_stem(slug), folder.name, results,
+                         (extra.get("vanished") or {}).get("records", []), _time.monotonic() - t0)
         except Exception as exc:
             _log("ERROR", f"scan failed: {exc}")
             q.put({"type": "error", "detail": str(exc)})
+            _notify_scan(None, folder.name, [], [], _time.monotonic() - t0, error=str(exc))
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -2026,7 +2092,8 @@ if __name__ == "__main__":
         except Exception as exc:  # PyObjC missing: fall back to a plain server
             _log("WARN", f"native app shell unavailable ({exc!r}) — running headless")
         else:
-            mac_app.run(app, port, _log, has_full_disk_access, photos_authorization)
+            mac_app.run(app, port, _log, has_full_disk_access, photos_authorization,
+                        set_notifier=_set_notifier)
             raise SystemExit(0)
     if STATIC_DIR.exists() and os.environ.get("PHOTO_CHECKER_NO_BROWSER") != "1":
         # Production mode: serve UI + API on one port, open the browser on it

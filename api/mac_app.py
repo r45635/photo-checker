@@ -11,6 +11,8 @@ thread and an NSApplication on the main thread:
   no Full Disk Access → explain once, with a button to the right Settings pane
   Photos access not yet decided → ask macOS for it now (since macOS 27 reading
     the library needs it even with Full Disk Access); denied → explain + Settings
+  long scan finished → macOS notification; clicking it opens that result
+    (permission asked at the first scan, when the user is there to answer)
 
 Dev runs (`python api/main.py`) don't use it; see main.py's entry point.
 """
@@ -18,7 +20,9 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 import webbrowser
+from urllib.parse import quote
 
 import uvicorn
 
@@ -74,7 +78,89 @@ def _ask_for_full_disk_access(AppKit) -> None:
         AppKit.NSWorkspace.sharedWorkspace().openURL_(AppKit.NSURL.URLWithString_(FDA_SETTINGS_URL))
 
 
-def run(app, port: int, log, has_fda=None, photos_status=None) -> None:
+class Notifier:
+    """macOS notifications through UNUserNotificationCenter (needs the signed .app:
+    notifications are tied to its bundle id)."""
+
+    def __init__(self, base_url: str, log):
+        import UserNotifications as UN
+        self.UN = UN
+        self.base_url = base_url
+        self.log = log
+        self.center = UN.UNUserNotificationCenter.currentNotificationCenter()
+        self._asked = False
+        self.status: int | None = None  # last known UNAuthorizationStatus (None = unknown yet)
+        self.refresh()
+
+    def _allowed(self, status) -> bool:
+        UN = self.UN
+        return status in (UN.UNAuthorizationStatusAuthorized, UN.UNAuthorizationStatusProvisional,
+                          getattr(UN, "UNAuthorizationStatusEphemeral", UN.UNAuthorizationStatusAuthorized))
+
+    def refresh(self) -> None:
+        """Read the current permission (never prompts) into self.status."""
+        def _settings(settings):
+            self.status = int(settings.authorizationStatus())
+        self.center.getNotificationSettingsWithCompletionHandler_(_settings)
+
+    def state(self) -> str:
+        """'allowed' | 'denied' | 'not_determined' | 'unknown' for the UI."""
+        if self.status is None:
+            return "unknown"
+        if self._allowed(self.status):
+            return "allowed"
+        return "not_determined" if self.status == self.UN.UNAuthorizationStatusNotDetermined else "denied"
+
+    def prepare(self) -> None:
+        """Ask for permission once per launch (no prompt once the user has answered)."""
+        if self._asked:
+            return
+        self._asked = True
+
+        def _done(granted, error):
+            self.refresh()
+            self.log("INFO" if granted else "WARN",
+                     "app: notifications allowed" if granted
+                     else f"app: notifications not allowed — {self.SETTINGS_HINT}")
+        UN = self.UN
+        self.center.requestAuthorizationWithOptions_completionHandler_(
+            UN.UNAuthorizationOptionAlert | UN.UNAuthorizationOptionSound, _done)
+
+    SETTINGS_HINT = "turn them on in System Settings → Notifications → Photo Checker"
+
+    def notify(self, title: str, body: str, slug: str | None = None) -> None:
+        """Send only if allowed: macOS accepts a request from a denied app without
+        error and then drops it, which would read as a notification sent."""
+        def _settings(settings):
+            status = int(settings.authorizationStatus())
+            self.status = status
+            if self._allowed(status):
+                self._send(title, body, slug)
+            else:
+                self.log("WARN", f"app: notification not shown, notifications are off for "
+                                 f"Photo Checker (status {status}) — {self.SETTINGS_HINT}")
+        self.center.getNotificationSettingsWithCompletionHandler_(_settings)
+
+    def _send(self, title: str, body: str, slug: str | None) -> None:
+        UN = self.UN
+        content = UN.UNMutableNotificationContent.alloc().init()
+        content.setTitle_(title)
+        content.setBody_(body)
+        content.setSound_(UN.UNNotificationSound.defaultSound())
+        url = self.base_url + (f"/?result={quote(slug)}" if slug else "/")
+        content.setUserInfo_({"url": url})
+        request = UN.UNNotificationRequest.requestWithIdentifier_content_trigger_(
+            str(uuid.uuid4()), content, None)
+
+        def _added(error):
+            if error:
+                self.log("WARN", f"app: notification not shown ({error})")
+            else:
+                self.log("INFO", f"app: notification sent: {title}")
+        self.center.addNotificationRequest_withCompletionHandler_(request, _added)
+
+
+def run(app, port: int, log, has_fda=None, photos_status=None, set_notifier=None) -> None:
     import AppKit
     import objc
     from Foundation import NSObject
@@ -91,7 +177,36 @@ def run(app, port: int, log, has_fda=None, photos_status=None) -> None:
         # Server stopped on its own (e.g. bind error): don't leave a zombie Dock icon.
         AppKit.NSApp.performSelectorOnMainThread_withObject_waitUntilDone_("terminate:", None, False)
 
-    class Delegate(NSObject):
+    notifier = None
+    try:
+        notifier = Notifier(url, log)
+    except Exception as exc:  # binding missing: scans just end without a notification
+        log("WARN", f"app: notifications unavailable ({exc!r})")
+    if notifier is not None and set_notifier is not None:
+        set_notifier(notifier)
+
+    protocols = []
+    try:
+        protocols.append(objc.protocolNamed("UNUserNotificationCenterDelegate"))
+    except Exception:
+        pass
+
+    class Delegate(NSObject, protocols=protocols):
+        # Show the banner even when Photo Checker is the active app.
+        def userNotificationCenter_willPresentNotification_withCompletionHandler_(self, _c, _n, handler):
+            UN = notifier.UN
+            handler(UN.UNNotificationPresentationOptionBanner | UN.UNNotificationPresentationOptionList
+                    | UN.UNNotificationPresentationOptionSound)
+
+        # Click on the notification: open that result in the browser.
+        def userNotificationCenter_didReceiveNotificationResponse_withCompletionHandler_(self, _c, response, handler):
+            try:
+                target = response.notification().request().content().userInfo().get("url") or url
+                log("INFO", "app: notification clicked — opening the result")
+                webbrowser.open(target)
+            finally:
+                handler()
+
         def applicationDidFinishLaunching_(self, _note):
             threading.Thread(target=serve, daemon=True).start()
 
@@ -123,5 +238,7 @@ def run(app, port: int, log, has_fda=None, photos_status=None) -> None:
     ns_app = AppKit.NSApplication.sharedApplication()
     delegate = Delegate.alloc().init()
     ns_app.setDelegate_(delegate)
+    if notifier is not None:
+        notifier.center.setDelegate_(delegate)
     ns_app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
     ns_app.run()

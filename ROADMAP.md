@@ -136,6 +136,7 @@ Graph API path was dropped in favour of the `rclone` CLI (built-in OAuth, no Azu
 - [x] Photos preview from Photos.sqlite + derivatives when osxphotos misses the asset
 - [x] Upload folder indexed with the scanned OneDrive folder; uploads added to the cached index
 - [x] ⚠ badge on results with vanished files
+- [x] macOS notification at the end of a long scan (click opens the result); permission state shown in the Scan dialog
 
 ### Scaling the photo grid further (optional, if needed)
 The grid currently stays smooth via `content-visibility` + `React.memo` with **no added

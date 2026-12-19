@@ -1,4 +1,5 @@
 osxphotos
+pyobjc-framework-UserNotifications; sys_platform == "darwin"   # end-of-scan notification (bundled app)
 send2trash
 pillow
 pillow-heif

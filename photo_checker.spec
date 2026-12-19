@@ -64,6 +64,7 @@ a = Analysis(
         "AppKit",
         "Foundation",
         "Photos",
+        "UserNotifications",
         # misc
         "send2trash",
         "multipart",

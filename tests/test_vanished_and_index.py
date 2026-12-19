@@ -250,3 +250,87 @@ def test_cache_add_records_an_upload(od):
     files = real_pc.load_onedrive_filenames("onedrive", "Images", extra_paths=["PhotoChecker"])
     assert files["new photo.jpg"] == [42]
     assert real_pc.onedrive_match("New Photo.JPG", 42, files) == "size"
+
+
+# ── end-of-scan notification ──────────────────────────────────────────────────
+
+def _recs(*statuses):
+    return [{"safe_to_delete": s} for s in statuses]
+
+
+def test_short_scan_no_notification():
+    assert main.scan_notification("F", _recs("YES"), [], main.NOTIFY_MIN_SECONDS - 1) is None
+
+
+def test_long_scan_counts():
+    title, body = main.scan_notification("Famille", _recs("YES", "YES", "MAYBE", "NO"), [], 60)
+    assert title == "Scan terminé : Famille"
+    assert body == "2 YES · 1 MAYBE · 1 NO"
+
+
+def test_long_scan_with_vanished_unbacked():
+    _, body = main.scan_notification("F", _recs("YES"), _recs("NO", "MAYBE", "YES"), 60)
+    assert "⚠ 3 fichiers disparus, dont 2 sauvegardés nulle part" in body
+
+
+def test_long_scan_with_one_vanished_backed_up():
+    _, body = main.scan_notification("F", _recs("YES"), _recs("YES"), 60)
+    assert body.endswith("⚠ 1 fichier disparu")
+
+
+def test_failed_long_scan():
+    title, body = main.scan_notification("F", [], [], 60, error="rclone exploded")
+    assert title == "Scan échoué : F" and body == "rclone exploded"
+
+
+class _FakeNotifier:
+    def __init__(self, fail=False):
+        self.prepared, self.sent, self.fail = 0, [], fail
+
+    def prepare(self):
+        self.prepared += 1
+
+    def notify(self, title, body, slug=None):
+        if self.fail:
+            raise RuntimeError("UN center gone")
+        self.sent.append((title, body, slug))
+
+
+def test_scan_prepares_then_notifies_with_slug(app_env, monkeypatch):
+    _, folder, _ = app_env
+    (folder / "a.jpg").write_bytes(b"x")
+    n = _FakeNotifier()
+    monkeypatch.setattr(main, "_notifier", n)
+    monkeypatch.setattr(main, "NOTIFY_MIN_SECONDS", 0)
+    slug = _scan(None, folder)["slug"]
+    assert n.prepared == 1
+    assert n.sent == [("Scan terminé : Famille", "0 YES · 0 MAYBE · 1 NO", slug)]
+
+
+def test_notification_failure_does_not_fail_the_scan(app_env, monkeypatch):
+    _, folder, _ = app_env
+    (folder / "a.jpg").write_bytes(b"x")
+    monkeypatch.setattr(main, "_notifier", _FakeNotifier(fail=True))
+    monkeypatch.setattr(main, "NOTIFY_MIN_SECONDS", 0)
+    assert _scan(None, folder)["total"] == 1
+
+
+def test_no_notifier_in_dev(app_env, monkeypatch):
+    _, folder, _ = app_env
+    (folder / "a.jpg").write_bytes(b"x")
+    monkeypatch.setattr(main, "_notifier", None)
+    assert _scan(None, folder)["total"] == 1
+
+
+def test_notifications_state(monkeypatch):
+    monkeypatch.setattr(main, "_notifier", None)
+    assert main.notifications_state() == {"state": "unavailable"}
+
+    class N:
+        def refresh(self):
+            pass
+
+        def state(self):
+            return "denied"
+    monkeypatch.setattr(main, "_notifier", N())
+    assert main.notifications_state() == {"state": "denied"}

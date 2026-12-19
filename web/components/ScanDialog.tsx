@@ -6,6 +6,7 @@ import {
   BASE,
   scanFolder,
   getOnedriveStatus,
+  getNotificationsState,
   saveOnedriveConfig,
   connectOnedrive,
   type OnedriveStatus,
@@ -37,6 +38,7 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
   const [odConnectError, setOdConnectError] = useState("")
   // Rebuild the OneDrive index before scanning; preset from its age (see status)
   const [odRefresh, setOdRefresh] = useState(true)
+  const [notifState, setNotifState] = useState("unknown")
 
   const outputRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -66,6 +68,7 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
       setOdEnabled(false)
       setOdExpanded(false)
       setTimeout(() => inputRef.current?.focus(), 150)
+      getNotificationsState().then(setNotifState)
       getOnedriveStatus()
         .then((s) => {
           setOdStatus(s)
@@ -521,6 +524,14 @@ export default function ScanDialog({ open, onClose, onScanned }: ScanDialogProps
               />
             </div>
           </div>
+        )}
+
+        {/* End-of-scan notifications turned off: say how to turn them on */}
+        {notifState === "denied" && (
+          <p style={{ margin: "0 24px 12px", fontSize: "0.75rem", color: "#94a3b8", lineHeight: 1.5 }}>
+            🔕 Notifications de fin de scan désactivées. Pour être prévenu à la fin d&apos;un long scan :
+            System Settings → Notifications → Photo Checker → Allow notifications.
+          </p>
         )}
 
         {/* Output area */}

@@ -228,6 +228,16 @@ export interface OnedriveStatus {
   auto_refresh_hours: number
 }
 
+export async function getNotificationsState(): Promise<string> {
+  try {
+    const res = await fetch(`${BASE}/api/notifications`)
+    if (!res.ok) return "unknown"
+    return (await res.json()).state ?? "unknown"
+  } catch {
+    return "unknown"
+  }
+}
+
 export async function getOnedriveStatus(): Promise<OnedriveStatus> {
   const res = await fetch(`${BASE}/api/onedrive/status`)
   await throwIfNotOk(res)
